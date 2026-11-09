@@ -2,6 +2,7 @@
 
 #include <NOOB/config.h>
 
+#include <errno.h>
 #include <malloc.h>
 #include <stdlib.h>
 #include <assert.h>
@@ -87,10 +88,22 @@ const void* noob_striptop(const void* ptr) {
     return noob_striptop<const void>(ptr);
 }
 
+static void* fail_with(int err) {
+    errno = err;
+    return NULL;
+}
+
+// `nbytes` plus the one-past-the-end byte (if configured), or false if that overflows
+static bool pad_size(size_t nbytes, size_t* out) {
+    return !__builtin_add_overflow(nbytes, PAD_BY_ONE_BYTE, out);
+}
+
 decltype(malloc) __libc_malloc;
 void* malloc(size_t nbytes) {
     IF_NOT_HOOKED(__libc_malloc(nbytes));
-    return LOGGED_CALL(noob_malloc, nbytes + PAD_BY_ONE_BYTE);
+    if (!pad_size(nbytes, &nbytes))
+        return fail_with(ENOMEM);
+    return LOGGED_CALL(noob_malloc, nbytes);
 }
 
 decltype(free) __libc_free;
@@ -102,38 +115,62 @@ void free(void* ptr) {
 decltype(realloc) __libc_realloc;
 void* realloc(void* oldptr, size_t newsize) {
     IF_NOT_HOOKED(__libc_realloc(oldptr, newsize));
-    return LOGGED_CALL(noob_realloc, oldptr, newsize + PAD_BY_ONE_BYTE);
+    // (realloc to 0 bytes frees)
+    if (newsize && !pad_size(newsize, &newsize))
+        return fail_with(ENOMEM);
+    return LOGGED_CALL(noob_realloc, oldptr, newsize);
 }
 
 void* reallocarray (void *ptr, size_t nmemb, size_t size) {
-    return realloc(ptr, (nmemb * size) + PAD_BY_ONE_BYTE);
+    size_t nbytes;
+    if (__builtin_mul_overflow(nmemb, size, &nbytes))
+        return fail_with(ENOMEM);
+    return realloc(ptr, nbytes);
 }
 
+// the other aligned allocation functions all end up here
 decltype(memalign) __libc_memalign;
 void* memalign(size_t alignment, size_t size) {
     IF_NOT_HOOKED(__libc_memalign(alignment, size));
-    return LOGGED_CALL(noob_memalign, alignment, size + PAD_BY_ONE_BYTE);
+    if (std::popcount(alignment) != 1)
+        return fail_with(EINVAL);
+    if (!pad_size(size, &size))
+        return fail_with(ENOMEM);
+    return LOGGED_CALL(noob_memalign, alignment, size);
 }
 
 void* valloc (size_t size) {
-    return memalign(0x1000, size + PAD_BY_ONE_BYTE);
+    return memalign(0x1000, size);
+}
+
+void* pvalloc (size_t size) {
+    // round up to whole pages
+    if (size > SIZE_MAX - 0xfff)
+        return fail_with(ENOMEM);
+    return memalign(0x1000, __builtin_align_up(size, 0x1000));
 }
 
 void* aligned_alloc (size_t alignment, size_t size) {
-    return memalign(alignment, size + PAD_BY_ONE_BYTE);
+    return memalign(alignment, size);
 }
 
 int posix_memalign (void **memptr, size_t alignment, size_t size) {
     if (alignment % sizeof(void*) != 0 || std::popcount(alignment) != 1)
         return EINVAL;
-    *memptr = memalign(alignment, size + PAD_BY_ONE_BYTE);
+    void* ptr = memalign(alignment, size);
+    if (!ptr)
+        return ENOMEM;
+    *memptr = ptr;
     return 0;
 }
 
 decltype(calloc) __libc_calloc;
 void* calloc(size_t nmemb, size_t size) {
     IF_NOT_HOOKED(__libc_calloc(nmemb, size));
-    return LOGGED_CALL(noob_calloc, (nmemb * size) + PAD_BY_ONE_BYTE);
+    size_t nbytes;
+    if (__builtin_mul_overflow(nmemb, size, &nbytes) || !pad_size(nbytes, &nbytes))
+        return fail_with(ENOMEM);
+    return LOGGED_CALL(noob_calloc, nbytes);
 }
 
 size_t malloc_usable_size(void* ptr) {

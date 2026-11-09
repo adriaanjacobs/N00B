@@ -7,6 +7,7 @@
 
 #include <dirent.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <malloc.h>
 
 #include <algorithm>
@@ -258,6 +259,56 @@ TEST(aligned_allocations) {
     auto big = std::make_unique<Big>();
     CHECK_EQ(addr_of(big.get()) % 256, 0u);
     CHECK(is_noob(big.get()));
+}
+
+// requests whose size computation overflows fail with ENOMEM, rather than returning a small block
+TEST(overflow_checks) {
+    errno = 0;
+    CHECK(!keep(calloc(SIZE_MAX / 2, 3)));
+    CHECK_EQ(errno, ENOMEM);
+    errno = 0;
+    CHECK(!keep(calloc(1ULL << 33, 1ULL << 33)));
+    CHECK_EQ(errno, ENOMEM);
+
+    void* ptr = malloc(10);
+    errno = 0;
+    CHECK(!reallocarray(ptr, SIZE_MAX / 2, 3));
+    CHECK_EQ(errno, ENOMEM);
+    // the original block is still there
+    ptr = reallocarray(ptr, 10, 10);
+    check_block(ptr, expected_size(100));
+    free(ptr);
+}
+
+TEST(aligned_api_edge_cases) {
+    // bad alignments
+    void* ptr = nullptr;
+    CHECK_EQ(posix_memalign(&ptr, 12, 100), EINVAL);
+    CHECK_EQ(posix_memalign(&ptr, 0, 100), EINVAL);
+    CHECK_EQ(posix_memalign(&ptr, 4, 100), EINVAL);    // not a multiple of sizeof(void*)
+    CHECK(!ptr);
+    for (size_t align : {0, 3, 24, 100}) {
+        errno = 0;
+        CHECK(!keep(memalign(align, 100)));
+        CHECK_EQ(errno, EINVAL);
+        errno = 0;
+        CHECK(!keep(aligned_alloc(align, 100)));
+        CHECK_EQ(errno, EINVAL);
+    }
+
+    // size 0 still gets a block, like malloc(0)
+    ptr = memalign(64, 0);
+    check_block(ptr, std::max<uint64_t>(64, expected_size(0)));
+    free(ptr);
+    ptr = nullptr;
+    CHECK_EQ(posix_memalign(&ptr, 64, 0), 0);
+    check_block(ptr, std::max<uint64_t>(64, expected_size(0)));
+    free(ptr);
+
+    // pvalloc rounds up to whole pages
+    ptr = pvalloc(5000);
+    check_block(ptr, expected_size(8192));
+    free(ptr);
 }
 
 TEST(libc_internals) {

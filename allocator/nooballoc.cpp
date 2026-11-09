@@ -549,8 +549,6 @@ void* noob_realloc(void* oldptr, size_t newsize) {
 
 void* noob_memalign(size_t alignment, size_t size) {
     assert(!hooked);
-    if (!size)
-        return NULL;
     assert(std::popcount(alignment) == 1); // pow2. might fail if 0
     size = std::max(alignment, std::bit_ceil(size));
     return noob_allocator.allocate(size);
