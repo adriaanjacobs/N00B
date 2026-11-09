@@ -454,7 +454,7 @@ struct NOOBAllocator {
             if (compat_guard_start == MAP_FAILED)
                 ASSERT_ELSE_PERROR(errno == EEXIST);
             auto compat_guard_end = mmap((void*)(size_region_base(NON_NOOB_MIN_RADIX) + size_region_size() - 0x2000), 0x1000, PROT_NONE, MAP_FIXED_NOREPLACE|MAP_ANON|MAP_PRIVATE|MAP_NORESERVE, -1, 0);
-            if (compat_guard_start == MAP_FAILED)
+            if (compat_guard_end == MAP_FAILED)
                 ASSERT_ELSE_PERROR(errno == EEXIST);
         }
 
