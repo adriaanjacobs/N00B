@@ -14,7 +14,5 @@ endif()
 target_link_options(nooballoc PRIVATE -flto -fuse-ld=lld-15)
 target_link_libraries(nooballoc "-ldl")
 
-add_executable(test_noob test.cpp)
-target_compile_options(test_noob PRIVATE
-    -fno-builtin -fno-builtin-function
-)
+enable_testing()
+add_subdirectory(tests)

@@ -133,3 +133,9 @@ As reported in the paper, we applied some patches to GCC in both editions of SPE
 We provide a simple [test/test.c](/test/test.c) file, which you may compile down using `noobclang` and use to test out N00B's functionality. 
 Please note that you'll need a platform supporting pointer masking to do this (see [Requirements](#requirements)). 
 
+## Allocator Tests
+[allocator/tests/](/allocator/tests/) contains AI-generated tests for N00B's allocator. 
+After building, run them with:
+```bash
+ctest --test-dir ${NOOB_DIR}/build/allocator --output-on-failure
+```

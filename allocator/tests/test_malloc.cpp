@@ -1,0 +1,385 @@
+// Tests of N00Balloc through the standard malloc API: links against libnooballoc.so, and runs under
+//  the n00bloader. `test_malloc [filter]` runs the tests whose name contains `filter`.
+#include "harness.h"
+
+#include <NOOB/config.h>
+#include <NOOB/memlayout.h>
+
+#include <dirent.h>
+#include <dlfcn.h>
+#include <malloc.h>
+
+#include <algorithm>
+#include <map>
+#include <memory>
+#include <random>
+#include <set>
+#include <string>
+#include <vector>
+
+extern "C" const void* noob_striptop(const void* ptr);
+extern "C" void noob_allocate_stacks(void** stack_array, uint8_t lowest_radix, uint8_t highest_radix);
+
+static uintptr_t addr_of(const void* ptr) {
+    return (uintptr_t) noob_striptop(ptr);
+}
+
+static bool is_noob(const void* ptr) {
+    return addr_of(ptr) < NOOB_MAX_ADDR;
+}
+
+// defeat allocation elision
+static void* volatile sink;
+static void* keep(void* ptr) {
+    sink = ptr;
+    return ptr;
+}
+
+static uint64_t pow2_ceil(uint64_t n) {
+    uint64_t p = 1;
+    while (p < n)
+        p <<= 1;
+    return p;
+}
+
+// the block size N00Balloc uses for a request of `n` bytes
+static uint64_t expected_size(size_t n) {
+    return pow2_ceil(std::max<size_t>(n + PAD_BY_ONE_BYTE, 16));
+}
+
+// the first and last blocks of every arena are never handed out (at least a cache line each)
+static unsigned reserved_blocks(uint64_t size) {
+    return std::max<uint64_t>(1, 64 / size);
+}
+
+// Everything the memory layout promises about a fresh block of `size` bytes.
+static void check_block(void* ptr, uint64_t size) {
+    CHECK(ptr);
+    uintptr_t addr = addr_of(ptr);
+    CHECK(is_noob(ptr));
+    CHECK_EQ(malloc_usable_size(ptr), size);
+    CHECK_EQ(block_size(extract_radix(addr)), size);
+    CHECK_EQ(addr % size, 0u);
+    CHECK_EQ(extract_offset(addr), 0u);
+    unsigned iptag = extract_inpointertag(addr);
+    CHECK(iptag >= reserved_blocks(size));
+    CHECK(iptag < (1U << TAG_WIDTH) - reserved_blocks(size));
+#if NOOB_TAG_POINTERS
+    CHECK_EQ(extract_toptag((uintptr_t) ptr), iptag);
+    // N00B's dereference check: the whole block can be accessed through this pointer...
+    CHECK_EQ(extract_inpointertag(addr + size - 1), iptag);
+    // ...but not a single byte of its neighbours
+    CHECK(extract_inpointertag(addr - 1) != iptag);
+    CHECK(extract_inpointertag(addr + size) != iptag);
+    // and N00B's arithmetic check: one past the start/end is still in the same arena
+    unsigned arena_shift = extract_radix(addr) + TAG_WIDTH;
+    CHECK_EQ((addr + size) >> arena_shift, addr >> arena_shift);
+    CHECK_EQ((addr - 1) >> arena_shift, addr >> arena_shift);
+#else
+    CHECK_EQ(extract_toptag((uintptr_t) ptr), 0);
+#endif
+    // and it's actually there, accessible through the (tagged) pointer
+    ((volatile char*) ptr)[0] = 1;
+    ((volatile char*) ptr)[size - 1] = 2;
+}
+
+TEST(small_sizes) {
+    for (size_t n = 0; n <= 70000; n++) {
+        void* ptr = malloc(n);
+        check_block(ptr, expected_size(n));
+        free(ptr);
+    }
+}
+
+TEST(power_of_two_boundaries) {
+    for (uint64_t size = 16; size <= (1ULL << 30); size *= 2) {
+        for (size_t n : {size - 1, size, size + 1}) {
+            void* ptr = malloc(n);
+            check_block(ptr, expected_size(n));
+            free(ptr);
+        }
+    }
+}
+
+// fill a few arenas: every block but the reserved ones is handed out exactly once
+TEST(every_block_index) {
+    for (size_t size : {16, 64, 128, 1024, 65536}) {
+        std::vector<void*> ptrs;
+        std::set<uintptr_t> addrs;
+        std::set<unsigned> iptags;
+        for (unsigned i = 0; i < 3 * (1U << TAG_WIDTH); i++) {
+            void* ptr = malloc(size - PAD_BY_ONE_BYTE);
+            check_block(ptr, size);
+            CHECK(addrs.insert(addr_of(ptr)).second);
+            iptags.insert(extract_inpointertag(addr_of(ptr)));
+            ptrs.push_back(ptr);
+        }
+        CHECK_EQ(iptags.size(), (1U << TAG_WIDTH) - 2 * reserved_blocks(size));
+        CHECK_EQ(*iptags.begin(), reserved_blocks(size));
+        for (auto& ptr : ptrs)
+            free(ptr);
+    }
+}
+
+TEST(freed_blocks_are_reused) {
+    void* keep_arena = malloc(16);
+    void* ptr = malloc(16);
+    free(ptr);
+    void* again = malloc(16);
+    CHECK_EQ(again, ptr);
+    free(again);
+    free(keep_arena);
+}
+
+static unsigned char pattern(uintptr_t addr, size_t i) {
+    return (addr >> 4) * 31 + i * 7 + 1;
+}
+
+// the start, the end, and a bit in between is enough to catch overlaps
+#define FOR_SAMPLED_BYTES(i, n) for (size_t i = 0; i < (n); i += (i < 64 || i + 64 >= (n)) ? 1 : 997)
+
+static void fill(void* ptr, size_t n) {
+    FOR_SAMPLED_BYTES(i, n)
+        ((unsigned char*) ptr)[i] = pattern(addr_of(ptr), i);
+}
+
+static void verify(void* ptr, size_t n) {
+    FOR_SAMPLED_BYTES(i, n)
+        CHECK_EQ(((unsigned char*) ptr)[i], pattern(addr_of(ptr), i));
+}
+
+TEST(random_no_overlap) {
+    std::mt19937_64 rng{42};
+    std::map<uintptr_t, std::pair<void*, size_t>> live;    // start -> (ptr, requested size)
+    for (int iter = 0; iter < 400000; iter++) {
+        if (live.size() < 3000 && (live.empty() || rng() % 100 < 55)) {
+            size_t n = random_size(rng, 17);
+            void* ptr = rng() % 20 ? malloc(n) : calloc(1, n);
+            CHECK(ptr);
+            uintptr_t lo = addr_of(ptr), hi = lo + malloc_usable_size(ptr);
+            auto next = live.lower_bound(lo);
+            CHECK(next == live.end() || next->first >= hi);
+            if (next != live.begin()) {
+                auto prev = std::prev(next);
+                CHECK(prev->first + malloc_usable_size(prev->second.first) <= lo);
+            }
+            fill(ptr, n);
+            live[lo] = {ptr, n};
+        } else {
+            auto it = live.lower_bound(rng() & ((1ULL << 47) - 1));
+            if (it == live.end())
+                it = live.begin();
+            verify(it->second.first, it->second.second);
+            free(it->second.first);
+            live.erase(it);
+        }
+    }
+    for (auto& [_, obj] : live) {
+        verify(obj.first, obj.second);
+        free(obj.first);
+    }
+}
+
+TEST(calloc_zeroes) {
+    std::mt19937_64 rng{7};
+    for (size_t n : {1, 16, 40, 48, 100, 1000, 4000, 5000, 65536, 100000, 1 << 20, 3 << 20}) {
+        for (int round = 0; round < 3; round++) {
+            std::vector<void*> ptrs;
+            for (int i = 0; i < 300 && (i < 20 || n < 100000); i++) {
+                auto* ptr = (char*) calloc(1, n);
+                CHECK(ptr);
+                for (size_t j = 0; j < n; j += (n > 4096 ? 509 : 1))
+                    CHECK_EQ(ptr[j], 0);
+                CHECK_EQ(ptr[n - 1], 0);
+                check_block(ptr, expected_size(n));
+                // dirty it, for the next round
+                memset(ptr, 0xab, malloc_usable_size(ptr));
+                ptrs.push_back(ptr);
+            }
+            // free in random order, to recycle dirty blocks in the next round
+            std::shuffle(ptrs.begin(), ptrs.end(), rng);
+            for (void* ptr : ptrs)
+                free(ptr);
+        }
+    }
+}
+
+TEST(realloc_semantics) {
+    CHECK(!realloc(malloc(10), 0));
+    void* ptr = realloc(nullptr, 10);
+    check_block(ptr, expected_size(10));
+    // grow step by step, preserving contents
+    size_t n = 10;
+    fill(ptr, n);
+    while (n < (8 << 20)) {
+        size_t next = n + n / 3 + 1;
+        void* old = ptr;
+        uintptr_t old_addr = addr_of(ptr);
+        uint64_t old_size = malloc_usable_size(ptr);
+        ptr = realloc(ptr, next);
+        FOR_SAMPLED_BYTES(i, n)
+            CHECK_EQ(((unsigned char*) ptr)[i], pattern(old_addr, i));
+        // stays put iff it still fits
+        CHECK_EQ((ptr == old), (next + PAD_BY_ONE_BYTE <= old_size));
+        if (ptr != old)
+            check_block(ptr, expected_size(next));
+        n = next;
+        fill(ptr, n);
+    }
+    // shrinking never moves the block
+    CHECK_EQ(realloc(ptr, 100), ptr);
+    free(ptr);
+}
+
+TEST(aligned_allocations) {
+    std::mt19937_64 rng{3};
+    for (size_t align = 16; align <= (1 << 20); align *= 2) {
+        for (int i = 0; i < 50; i++) {
+            size_t n = random_size(rng, align > 4096 ? 22 : 16);
+            // a power-of-two block, aligned to its size
+            uint64_t size = std::max<uint64_t>(align, expected_size(n));
+            void* ptr = memalign(align, n);
+            check_block(ptr, size);
+            free(ptr);
+            ptr = aligned_alloc(align, n);
+            check_block(ptr, size);
+            free(ptr);
+            ptr = nullptr;
+            CHECK_EQ(posix_memalign(&ptr, align, n), 0);
+            check_block(ptr, size);
+            free(ptr);
+        }
+    }
+    void* ptr = valloc(5000);
+    CHECK_EQ(addr_of(ptr) % 4096, 0u);
+    free(ptr);
+
+    struct alignas(256) Big { char c[300]; };
+    auto big = std::make_unique<Big>();
+    CHECK_EQ(addr_of(big.get()) % 256, 0u);
+    CHECK(is_noob(big.get()));
+}
+
+TEST(libc_internals) {
+    char* dup = strdup("hello");
+    CHECK(is_noob(dup));
+    CHECK(!strcmp(dup, "hello"));
+    free(dup);
+
+    char* str = nullptr;
+    CHECK(asprintf(&str, "%d-%s", 42, "abc") > 0);
+    CHECK(is_noob(str));
+    CHECK(!strcmp(str, "42-abc"));
+    free(str);
+
+    // stdio buffers & getline, which the kernel reads into through tagged pointers
+    FILE* f = fopen("/proc/self/maps", "r");
+    CHECK(f);
+    char* line = nullptr;
+    size_t cap = 0;
+    int lines = 0;
+    while (getline(&line, &cap, f) > 0)
+        lines++;
+    CHECK(lines > 5);
+    CHECK(is_noob(line));
+    free(line);
+    fclose(f);
+
+    DIR* dir = opendir("/proc/self");
+    CHECK(dir);
+    int entries = 0;
+    while (readdir(dir))
+        entries++;
+    CHECK(entries > 10);
+    closedir(dir);
+
+    void* lib = dlopen("libm.so.6", RTLD_NOW);
+    CHECK(lib);
+    auto cos = (double (*)(double)) dlsym(lib, "cos");
+    CHECK(cos && cos(0) == 1.0);
+    dlclose(lib);
+
+    std::map<std::string, std::vector<int>> map;
+    for (int i = 0; i < 20000; i++)
+        map[std::to_string(i % 1000) + " is a long enough key to not be inlined"].push_back(i);
+    for (auto& [key, vec] : map) {
+        CHECK(is_noob(key.data()));
+        CHECK(is_noob(vec.data()));
+        CHECK_EQ(vec.size(), 20u);
+    }
+}
+
+TEST(fork_child_allocates) {
+    std::vector<void*> ptrs;
+    for (int i = 0; i < 1000; i++)
+        ptrs.push_back(malloc(i));
+    pid_t pid = fork();
+    if (pid == 0) {
+        for (void* ptr : ptrs)
+            free(ptr);
+        for (int i = 0; i < 100000; i++)
+            free(keep(malloc(i % 5000)));
+        _exit(0);
+    }
+    int status;
+    CHECK_EQ(waitpid(pid, &status, 0), pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    for (void* ptr : ptrs)
+        free(ptr);
+}
+
+static void* stacks[64];
+static constexpr unsigned lowest_stack = std::max(4, NOOB_MIN_RADIX), highest_stack = 20;
+
+TEST(stacks_are_mapped) {
+    noob_allocate_stacks(stacks, lowest_stack, highest_stack);
+    for (unsigned radix = lowest_stack; radix <= highest_stack; radix++) {
+        uintptr_t stack = (uintptr_t) stacks[radix];
+        CHECK_EQ(extract_radix(stack), radix);
+        CHECK_EQ(extract_toptag(stack), 0);
+        CHECK_EQ(stack % NOOB_STACK_SIZE, 0u);
+        ((volatile char*) stack)[0] = 1;
+        ((volatile char*) stack)[NOOB_STACK_SIZE - 0x1001] = 1;
+        // and the heap does not overlap it
+        void* ptr = malloc(1ULL << radix);
+        uintptr_t addr = addr_of(ptr);
+        CHECK(addr + (1ULL << radix) <= stack || addr >= stack + NOOB_STACK_SIZE);
+        free(ptr);
+    }
+}
+
+TEST(stack_guard_page) {
+    noob_allocate_stacks(stacks, lowest_stack, highest_stack);
+    expect_death([] {
+        ((volatile char*) stacks[lowest_stack])[NOOB_STACK_SIZE - 1] = 1;
+    }, "", SIGSEGV);
+}
+
+TEST(double_free) {
+    expect_death([] {
+        keep(malloc(24));   // keeps the arena alive
+        void* ptr = malloc(24);
+        free(ptr);
+        free(ptr);
+    }, "Double free!");
+}
+
+TEST(invalid_free) {
+    expect_death([] {
+        void* ptr = malloc(100);
+        free((char*) ptr + 16);
+    }, "extract_offset");
+#if NOOB_TAG_POINTERS && !COUNT_NOOB_FAILURES
+    expect_death([] {
+        void* ptr = malloc(100);
+        void* next = malloc(100);
+        // a pointer to `next`, derived from `ptr` (so with `ptr`'s toptag)
+        free((char*) ptr + (addr_of(next) - addr_of(ptr)));
+    }, "freed_pointer_in_bounds");
+#endif
+}
+
+int main(int argc, char** argv) {
+    fprintf(stderr, "test_malloc: TW=%d toptag@%d tags=%d\n", TAG_WIDTH, NOOB_TOPTAG_START, NOOB_TAG_POINTERS);
+    return run_tests(argc, argv);
+}
