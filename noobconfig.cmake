@@ -36,28 +36,28 @@ if(NOOB_TAG_SCHEME STREQUAL "TBI")
     set(NOOB_TOPTAG_START       56) # amount to shift down by to obtain the toptag. N00B assumes that all bits above the toptag are 0
     # no minimum allocation size
     #   the implementation may enforce additional minima for performance/simplicity
-    #   but this setting guarantees that the actual radix will be encoded natively in the pointer
-    set(NOOB_MIN_RADIX          0x0)
+    #   but this setting guarantees that the actual power will be encoded natively in the pointer
+    set(NOOB_MIN_POWER          0x0)
     # allocator may enforce lower limits (e.g. 34), but mapping non-noob above this
     #   ensures that it is transparently ignored by our instrumentation, without explicit masking
     #   48 is the magical value where all instrumentation is transparently ignored
-    set(NON_NOOB_MIN_RADIX      48)
+    set(NON_NOOB_MIN_POWER      48)
 elseif(NOOB_TAG_SCHEME STREQUAL "LAM")
     message(STATUS "N00B target: Intel LAM (x86_64)")
     set(TAG_WIDTH               8)
     set(NOOB_TOPTAG_START       55)
     # minimum 16B allocations
-    set(NOOB_MIN_RADIX          0x4)
+    set(NOOB_MIN_POWER          0x4)
     # maximum 16GB allocations
-    set(NON_NOOB_MIN_RADIX      35)
+    set(NON_NOOB_MIN_POWER      35)
 elseif(NOOB_TAG_SCHEME STREQUAL "UAI")
     message(STATUS "N00B target: AMD UAI (x86_64)")
     set(TAG_WIDTH               7)
     set(NOOB_TOPTAG_START       56)
     # minimum 16B allocations
-    set(NOOB_MIN_RADIX          0x4)
+    set(NOOB_MIN_POWER          0x4)
     # maximum 16GB allocations
-    set(NON_NOOB_MIN_RADIX      35)
+    set(NON_NOOB_MIN_POWER      35)
 else()
     message(FATAL_ERROR "Unknown NOOB_TAG_SCHEME '${NOOB_TAG_SCHEME}', expected TBI, LAM or UAI")
 endif()
@@ -65,7 +65,7 @@ endif()
 set(NOOB_IGNORE_ERRORS      OFF)
 set(NOOB_TAG_POINTERS       ON)
 
-math(EXPR NOOB_MAX_ADDR "(${NON_NOOB_MIN_RADIX}-${NOOB_MIN_RADIX})<<42" OUTPUT_FORMAT HEXADECIMAL)
+math(EXPR NOOB_MAX_ADDR "(${NON_NOOB_MIN_POWER}-${NOOB_MIN_POWER})<<42" OUTPUT_FORMAT HEXADECIMAL)
 
 set(NOOB_STACK_SIZE             0x400000ULL) # bzip2 needs large objects on the stack!
 

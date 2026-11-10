@@ -17,7 +17,7 @@ void noob_non_allocating_printf(const char* fmt, ...);
 // does this pointer belong to N00B?
 bool noob_is_nonnoob(uintptr_t ptr);
 
-void noob_init(size_t max_radix, bool* inside);
+void noob_init(size_t max_power, bool* inside);
 
 void* noob_malloc(size_t nbytes);
 
@@ -31,4 +31,4 @@ void* noob_calloc(size_t nbytes);
 
 size_t noob_usable_size(void* ptr);
 
-extern "C" void noob_allocate_stacks(void** stack_array, uint8_t lowest_radix, uint8_t highest_radix);
+extern "C" void noob_allocate_stacks(void** stack_array, uint8_t lowest_power, uint8_t highest_power);

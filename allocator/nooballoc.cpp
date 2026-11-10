@@ -67,7 +67,7 @@ extern "C" uint64_t noob_total_dereferences;
 #endif
 
 bool noob_is_nonnoob(uintptr_t ptr) {
-    return extract_radix(ptr) >= NON_NOOB_MIN_RADIX;
+    return extract_power(ptr) >= NON_NOOB_MIN_POWER;
 }
 
 void noob_print_ptr(const char* prefix, void* ptr) {
@@ -78,41 +78,41 @@ void noob_print_ptr(const char* prefix, void* ptr) {
         return;
     }
     
-    fprintf(stderr, "\tradix:  %u\n", extract_radix(ptrint));
+    fprintf(stderr, "\tpower:  %u\n", extract_power(ptrint));
     fprintf(stderr, "\ttoptag: 0x%x\n", extract_toptag(ptrint));
     fprintf(stderr, "\tintag:  0x%x\n", extract_inpointertag(ptrint));
-    fprintf(stderr, "\toffset: 0x%lx\n", ptrint & ((1U << extract_radix(ptrint)) - 1));
+    fprintf(stderr, "\toffset: 0x%lx\n", ptrint & ((1U << extract_power(ptrint)) - 1));
 }
 
-size_t arena_idx_in_size_region(uintptr_t ptr, uint8_t radix) {
-    return (ptr - size_region_base(radix)) / single_arena_size(radix);
+size_t arena_idx_in_size_region(uintptr_t ptr, uint8_t power) {
+    return (ptr - size_region_base(power)) / single_arena_size(power);
 }
 
 size_t arena_idx_in_size_region(uintptr_t ptr) {
-    auto radix = extract_radix(ptr);
-    return arena_idx_in_size_region(ptr, radix);
+    auto power = extract_power(ptr);
+    return arena_idx_in_size_region(ptr, power);
 }
 
 inline size_t arena_base(uintptr_t ptr) {
-    auto radix = extract_radix(ptr);
+    auto power = extract_power(ptr);
     ptr &= (~0ULL >> (64 - NOOB_TOPTAG_START)); // clear the top bits
-    ptr &= ~static_cast<uint64_t>(TAG_T_MAX) << radix; // clear the iptag & offset
+    ptr &= ~static_cast<uint64_t>(TAG_T_MAX) << power; // clear the iptag & offset
     return ptr;
 }
 
-// finds & returns an size-aligned mapping of size `size` containing `in_pointer_radix` in the radix bits
-static void* mmap_arena_aritharea(uint8_t in_pointer_radix, size_t aritharea_size, void* suggested_location) {
-    assert(extract_radix((uintptr_t) suggested_location) == in_pointer_radix);
+// finds & returns an size-aligned mapping of size `size` containing `in_pointer_power` in the power bits
+static void* mmap_arena_aritharea(uint8_t in_pointer_power, size_t aritharea_size, void* suggested_location) {
+    assert(extract_power((uintptr_t) suggested_location) == in_pointer_power);
     assert(aritharea_size >= 0x1000);
     assert(aritharea_size % 0x1000 == 0);
     assert(aritharea_size % 2 == 0);
     assert(__builtin_is_aligned(suggested_location, aritharea_size));
     assert(size_region_size() % aritharea_size == 0);
-    if (aritharea_size > single_arena_size(in_pointer_radix))
-        assert(aritharea_size % single_arena_size(in_pointer_radix) == 0);
+    if (aritharea_size > single_arena_size(in_pointer_power))
+        assert(aritharea_size % single_arena_size(in_pointer_power) == 0);
     else
-        assert(single_arena_size(in_pointer_radix) % aritharea_size == 0);
-    auto align_to = std::max(aritharea_size, single_arena_size(in_pointer_radix));
+        assert(single_arena_size(in_pointer_power) % aritharea_size == 0);
+    auto align_to = std::max(aritharea_size, single_arena_size(in_pointer_power));
 
     // round-robin try out all the possibilities
     auto aloc = (uintptr_t) suggested_location;
@@ -125,7 +125,7 @@ static void* mmap_arena_aritharea(uint8_t in_pointer_radix, size_t aritharea_siz
 
         // increment & mask
         aloc += align_to;
-        aloc = size_region_base(in_pointer_radix) + ((aloc - size_region_base(in_pointer_radix)) % size_region_size());
+        aloc = size_region_base(in_pointer_power) + ((aloc - size_region_base(in_pointer_power)) % size_region_size());
         
         // if we've gone all the way around, then we couldn't find any possible mapping
         assert(aloc != (uintptr_t) suggested_location && "No more VM space available");
@@ -133,7 +133,7 @@ static void* mmap_arena_aritharea(uint8_t in_pointer_radix, size_t aritharea_siz
     // we've found one at aloc
     assert((void*) aloc != MAP_FAILED);
     assert(aloc % aritharea_size == 0);
-    assert(aloc % single_arena_size(in_pointer_radix) == 0);
+    assert(aloc % single_arena_size(in_pointer_power) == 0);
     return (void*) aloc;
 }
 
@@ -143,7 +143,7 @@ struct NOOBArena {
     //  they are, by definition, free
     std::bitset<NOOB_OBJS_PER_ARENA> fresh_status;
     void* base;
-    const uint8_t radix;
+    const uint8_t power;
 
     bool is_full() const {
         return free_status.none();
@@ -158,18 +158,18 @@ struct NOOBArena {
     }
 
     size_t idx_in_containing_size_region() const {
-        return arena_idx_in_size_region((uintptr_t) base, radix);
+        return arena_idx_in_size_region((uintptr_t) base, power);
     }
 
-    NOOBArena(uint8_t radix, void* location, bool is_suggestion = true) :
-        radix{radix}
+    NOOBArena(uint8_t power, void* location, bool is_suggestion = true) :
+        power{power}
     {
         free_status.flip(); // set all to free
         fresh_status.flip(); // at first, all blocks are fresh
 
         {   // set (at least) the first and last cache line of every arena to "allocated"
             //  this is a poor man's way to ensure benign arithmetic-capable boundary objects
-            auto num_indices = std::max(1UL, 64UL / (1UL << radix));
+            auto num_indices = std::max(1UL, 64UL / (1UL << power));
             for (uint i = 0; i < num_indices; i++) {
                 auto complementary_i = free_status.size() - 1 - i;
                 free_status[i] = false;
@@ -180,12 +180,12 @@ struct NOOBArena {
             assert(free_status.any()); // otherwise this arena is so small we just filled it with arithmetic padding
         }
 
-        base = !is_suggestion ? location : mmap_arena_aritharea(radix, single_arena_size(radix), location);
+        base = !is_suggestion ? location : mmap_arena_aritharea(power, single_arena_size(power), location);
         // get rw access to the arena
         if (is_suggestion) // otherwise it's already RW
-            ASSERT_ELSE_PERROR(mprotect(base, single_arena_size(radix), PROT_READ|PROT_WRITE) == 0);
+            ASSERT_ELSE_PERROR(mprotect(base, single_arena_size(power), PROT_READ|PROT_WRITE) == 0);
 
-        assert((uintptr_t) base % single_arena_size(radix) == 0);
+        assert((uintptr_t) base % single_arena_size(power) == 0);
     }
 
     void* allocate(uint idx) {
@@ -194,8 +194,8 @@ struct NOOBArena {
         fresh_status[idx] = false;
 
         // calculate the address of the block at this idx
-        auto ptr = ((uintptr_t) base) + idx * block_size(radix);
-        assert(extract_radix(ptr) == radix);
+        auto ptr = ((uintptr_t) base) + idx * block_size(power);
+        assert(extract_power(ptr) == power);
 
 #if NOOB_TAG_POINTERS
         // embed the lowestMSBs in the top bits now
@@ -239,21 +239,21 @@ struct NOOBSizeAllocator {
     // if there are any free arenas, they will be in the back here
     //  requires `arenas` iterators to be stable
     std::vector<decltype(arenas)::iterator> arenas_with_free_entries;
-    const uint8_t radix;
+    const uint8_t power;
 
-    NOOBSizeAllocator(uint8_t radix) : 
-        radix{radix}
+    NOOBSizeAllocator(uint8_t power) : 
+        power{power}
     {}
 
     void* figure_out_a_good_base_suggestion() {
-        void* suggested_base = (void*) size_region_base(radix);
+        void* suggested_base = (void*) size_region_base(power);
         for (auto& [_, arena] : arenas) 
-            suggested_base = (void*) ((uintptr_t) arena.base + single_arena_size(radix));
+            suggested_base = (void*) ((uintptr_t) arena.base + single_arena_size(power));
         // for non-0x1000-aligned single_arena bases, align up
         suggested_base = __builtin_align_up(suggested_base, 0x1000);
 
-        if (extract_radix((uintptr_t) suggested_base) != radix)
-            suggested_base = (void*) size_region_base(radix);
+        if (extract_power((uintptr_t) suggested_base) != power)
+            suggested_base = (void*) size_region_base(power);
         return suggested_base;
     }
 
@@ -277,20 +277,20 @@ struct NOOBSizeAllocator {
         //  sometimes, we have to create more than one arena here to fill the minimum amount of memory we get from the OS
         auto new_arenas_to_create = 1;
         auto multiarena_base = (uint8_t*) figure_out_a_good_base_suggestion();
-        bool multiarena = single_arena_size(radix) < 0x1000;
+        bool multiarena = single_arena_size(power) < 0x1000;
         if (multiarena) {
-            assert(0x1000 % single_arena_size(radix) == 0);
-            new_arenas_to_create = 0x1000/single_arena_size(radix);
-            multiarena_base = (uint8_t*) mmap_arena_aritharea(radix, 0x1000, figure_out_a_good_base_suggestion());
+            assert(0x1000 % single_arena_size(power) == 0);
+            new_arenas_to_create = 0x1000/single_arena_size(power);
+            multiarena_base = (uint8_t*) mmap_arena_aritharea(power, 0x1000, figure_out_a_good_base_suggestion());
             ASSERT_ELSE_PERROR(mprotect(multiarena_base, 0x1000, PROT_READ|PROT_WRITE) == 0);
         }
 
         // iterate through the arena space. for non-multiarenas, this loop executes just once
         do {
             new_arenas_to_create--;
-            void* base = multiarena_base + new_arenas_to_create * single_arena_size(radix);
+            void* base = multiarena_base + new_arenas_to_create * single_arena_size(power);
 
-            NOOBArena arena{radix, base, !multiarena};
+            NOOBArena arena{power, base, !multiarena};
             // i have to explicitly compute this upfront since there is no standard function argument evaluation order
             auto arena_idx = arena.idx_in_containing_size_region(); 
             auto [it, inserted] = arenas.try_emplace(arena_idx, std::move(arena));
@@ -352,7 +352,7 @@ struct NOOBSizeAllocator {
         
         // we found some non-fresh blocks that we still have to zero
         auto block = arena_it->second.allocate();
-        memset(noob_striptop(block), 0, block_size(radix));
+        memset(noob_striptop(block), 0, block_size(power));
         return block;
     }
 };
@@ -404,12 +404,12 @@ extern "C" void noob_initialize_noobstacks() __attribute__((weak));
 struct NOOBAllocator {
     std::vector<NOOBSizeAllocator> per_size_allocators;
     // determines maximum allocation size
-    const uint8_t max_radix;
-    const uint8_t min_radix = std::max(4, NOOB_MIN_RADIX);
+    const uint8_t max_power;
+    const uint8_t min_power = std::max(4, NOOB_MIN_POWER);
 
     __attribute__((optnone))
-    NOOBAllocator(uint8_t max_radix) :
-        max_radix{max_radix}
+    NOOBAllocator(uint8_t max_power) :
+        max_power{max_power}
     {
         fprintf(stderr, "Initializing NOOB...\n");
         
@@ -452,27 +452,27 @@ struct NOOBAllocator {
 #endif
 #endif
 
-        // The non-NOOB memory region is mapped at address 2^NON_NOOB_MIN_RADIX -> VA_MAX. Instrumentation ignores these pointers as follows:
+        // The non-NOOB memory region is mapped at address 2^NON_NOOB_MIN_POWER -> VA_MAX. Instrumentation ignores these pointers as follows:
         //  the dereferences checks:
-        //      on x86 UAI: will explicitly ignore pointers with that radix
-        //      on AArch64: will implicitly ignore those pointers because the NON_NOOB_MIN_RADIX is 48, which means that the "in-pointer tag" will be read as 0 from the upper bits, and the toptag too.
-        //  the arithmetic check will "transparently" do so, based on the assumption that non-noob memory object are supposedly "huge" (i.e. 2^NON_NOOB_MIN_RADIX bytes), and allocated in arenas that are 2^TAG_WIDTH * 2^NON_NOOB_MIN_RADIX bytes large
-        //      the idea is that arithmetic on those is unlikely to escape the arena boundaries. Arena boundaries exist at multiples of 2^TAG_WIDTH * 2^NON_NOOB_MIN_RADIX
+        //      on x86 UAI: will explicitly ignore pointers with that power
+        //      on AArch64: will implicitly ignore those pointers because the NON_NOOB_MIN_POWER is 48, which means that the "in-pointer tag" will be read as 0 from the upper bits, and the toptag too.
+        //  the arithmetic check will "transparently" do so, based on the assumption that non-noob memory object are supposedly "huge" (i.e. 2^NON_NOOB_MIN_POWER bytes), and allocated in arenas that are 2^TAG_WIDTH * 2^NON_NOOB_MIN_POWER bytes large
+        //      the idea is that arithmetic on those is unlikely to escape the arena boundaries. Arena boundaries exist at multiples of 2^TAG_WIDTH * 2^NON_NOOB_MIN_POWER
         //          on AArch64 systems, this is 2^8 * 2^48 = 2^56 bytes, which is larger than the entire virtual address space (2^48) -> no real arithmetic restrictions. 
         //          on UAI x86 systems, this is 2^7 * 2^35 = 2^42 bytes, which is the size of a size region -> we will effectively restrict arithmetic to within the size region boundaries. 
         //              to ensure that this does not cause issues for non-noob-managed memory that is allocated near these boundaries, we map a page at the start and end of the non-noob-managed memory region
         {
-            auto compat_guard_start = mmap((void*)size_region_base(NON_NOOB_MIN_RADIX), 0x1000, PROT_NONE, MAP_FIXED_NOREPLACE|MAP_ANON|MAP_PRIVATE|MAP_NORESERVE, -1, 0);
+            auto compat_guard_start = mmap((void*)size_region_base(NON_NOOB_MIN_POWER), 0x1000, PROT_NONE, MAP_FIXED_NOREPLACE|MAP_ANON|MAP_PRIVATE|MAP_NORESERVE, -1, 0);
             if (compat_guard_start == MAP_FAILED)
                 ASSERT_ELSE_PERROR(errno == EEXIST);
-            auto compat_guard_end = mmap((void*)(size_region_base(NON_NOOB_MIN_RADIX) + size_region_size() - 0x2000), 0x1000, PROT_NONE, MAP_FIXED_NOREPLACE|MAP_ANON|MAP_PRIVATE|MAP_NORESERVE, -1, 0);
+            auto compat_guard_end = mmap((void*)(size_region_base(NON_NOOB_MIN_POWER) + size_region_size() - 0x2000), 0x1000, PROT_NONE, MAP_FIXED_NOREPLACE|MAP_ANON|MAP_PRIVATE|MAP_NORESERVE, -1, 0);
             if (compat_guard_end == MAP_FAILED)
                 ASSERT_ELSE_PERROR(errno == EEXIST);
         }
 
-        assert(max_radix > min_radix && max_radix < NON_NOOB_MIN_RADIX && max_radix <= (42 - TAG_WIDTH));
-        for (uint8_t radix = min_radix; radix <= max_radix; radix++) {
-            per_size_allocators.push_back(NOOBSizeAllocator{radix});
+        assert(max_power > min_power && max_power < NON_NOOB_MIN_POWER && max_power <= (42 - TAG_WIDTH));
+        for (uint8_t power = min_power; power <= max_power; power++) {
+            per_size_allocators.push_back(NOOBSizeAllocator{power});
         }
 
         hooked = true;
@@ -483,15 +483,15 @@ struct NOOBAllocator {
         hooked = false;
     }
 
-    NOOBSizeAllocator& getSizeAllocatorForRadix(uint8_t radix) {
-        size_t index = radix - min_radix;
+    NOOBSizeAllocator& getSizeAllocatorForPower(uint8_t power) {
+        size_t index = power - min_power;
         return per_size_allocators.at(index);
     }
 
     NOOBSizeAllocator& getSizeAllocatorFor(size_t allocation_size) {
         if (allocation_size < 16)
             allocation_size = 16;
-        return getSizeAllocatorForRadix(std::countr_zero(std::bit_ceil(allocation_size)));
+        return getSizeAllocatorForPower(std::countr_zero(std::bit_ceil(allocation_size)));
     }
 
     void* allocate(size_t nbytes) {
@@ -518,14 +518,14 @@ struct NOOBAllocator {
     void free(void* ptr) {
         assert_ptr_valid(ptr);
         // now delegate to the relevant size allocator to mark as free
-        getSizeAllocatorForRadix(extract_radix((uintptr_t) ptr)).free(ptr);
+        getSizeAllocatorForPower(extract_power((uintptr_t) ptr)).free(ptr);
     }
 
     void* realloc(void* oldptr, size_t newsize) {
         assert_ptr_valid(oldptr);
-        auto radix = extract_radix((uintptr_t) oldptr);
-        getSizeAllocatorForRadix(radix).assert_is_allocated(oldptr);
-        auto oldsize = 1ULL << radix;
+        auto power = extract_power((uintptr_t) oldptr);
+        getSizeAllocatorForPower(power).assert_is_allocated(oldptr);
+        auto oldsize = 1ULL << power;
         if (oldsize >= newsize)
             return oldptr;
         auto newptr = allocate(newsize);
@@ -540,7 +540,7 @@ struct NOOBAllocator {
 };
 
 // never dealloc
-NOOBAllocator noob_allocator{NOOB_MAX_HEAP_RADIX};
+NOOBAllocator noob_allocator{NOOB_MAX_HEAP_POWER};
 
 void* noob_malloc(size_t nbytes) {
     assert(!hooked);
@@ -579,19 +579,19 @@ void* noob_calloc(size_t nbytes) {
 
 size_t noob_usable_size(void* ptr) {
     assert(!hooked);
-    auto radix = extract_radix((uintptr_t) ptr);
-    return 1ULL << radix;
+    auto power = extract_power((uintptr_t) ptr);
+    return 1ULL << power;
 }
 
 static uintptr_t noob_embed_inpointer_tag(uintptr_t ptr, uint16_t tag) {
-    auto radix = extract_radix(ptr);
-    auto offset = ptr & ((1ULL << radix) - 1);
+    auto power = extract_power(ptr);
+    auto offset = ptr & ((1ULL << power) - 1);
 
-    ptr >>= radix;
+    ptr >>= power;
     ptr &= ~static_cast<uint64_t>(TAG_T_MAX);
     assert(tag <= NOOB_OBJS_PER_ARENA - 1);
     ptr |= tag;
-    ptr <<= radix;
+    ptr <<= power;
     ptr |= offset;
 
     return ptr;
@@ -638,8 +638,8 @@ static void check_ptr_arithmetic(void* ptr, void* base) {
     auto baseint = (uintptr_t) base;
     auto ptrint = (uintptr_t) ptr;
 
-    auto radix = extract_radix(baseint);
-    auto mask_invariant_bits = (~static_cast<uint64_t>(TAG_T_MAX)) << radix;
+    auto power = extract_power(baseint);
+    auto mask_invariant_bits = (~static_cast<uint64_t>(TAG_T_MAX)) << power;
     auto arith_area_size = ~mask_invariant_bits;
     auto aritharea_base = baseint & mask_invariant_bits;
     auto offset = ptrint - aritharea_base;
@@ -655,20 +655,20 @@ static void check_ptr_arithmetic(void* ptr, void* base) {
 
 extern "C" {
 
-void noob_allocate_stacks(void** stack_array, uint8_t lowest_radix, uint8_t highest_radix) {
-    fprintf(stderr, "Allocating NOOB stacks between %d and %d...\n", lowest_radix, highest_radix);
-    assert(highest_radix >= lowest_radix);
-    assert(lowest_radix >= std::max(3, NOOB_MIN_RADIX) && "We don't map noobstacks for stack objects too small");
-    assert((1U << highest_radix) < NOOB_STACK_SIZE && "We don't map noobstacks for objects > NOOB_STACK_SIZE");
-    assert(highest_radix < NON_NOOB_MIN_RADIX);
-    for (uint radix = lowest_radix; radix <= highest_radix; radix++) {
+void noob_allocate_stacks(void** stack_array, uint8_t lowest_power, uint8_t highest_power) {
+    fprintf(stderr, "Allocating NOOB stacks between %d and %d...\n", lowest_power, highest_power);
+    assert(highest_power >= lowest_power);
+    assert(lowest_power >= std::max(3, NOOB_MIN_POWER) && "We don't map noobstacks for stack objects too small");
+    assert((1U << highest_power) < NOOB_STACK_SIZE && "We don't map noobstacks for objects > NOOB_STACK_SIZE");
+    assert(highest_power < NON_NOOB_MIN_POWER);
+    for (uint power = lowest_power; power <= highest_power; power++) {
         // let's try to map this immediately at the start of the size region
-        auto stack = mmap_arena_aritharea(radix, NOOB_STACK_SIZE, (void*) size_region_base(radix));
-        assert(extract_radix((uintptr_t) stack) == radix);
+        auto stack = mmap_arena_aritharea(power, NOOB_STACK_SIZE, (void*) size_region_base(power));
+        assert(extract_power((uintptr_t) stack) == power);
         assert(extract_toptag((uintptr_t) stack) == 0); // stackptr shouldnt be toptagged
         // we leave a guard page at the end here to detect stack overflow
         ASSERT_ELSE_PERROR(mprotect(stack, NOOB_STACK_SIZE - 0x1000, PROT_READ|PROT_WRITE) == 0);
-        stack_array[radix] = stack;
+        stack_array[power] = stack;
     }
 }
 
@@ -677,20 +677,20 @@ void noob_access_check(void* ptr, void* base, bool checkDeref, bool checkArith) 
     if (checkArith)
         check_ptr_arithmetic(ptr, base);
     
-    auto radix = extract_radix((uintptr_t) base);
+    auto power = extract_power((uintptr_t) base);
     auto embedded_tag = extract_inpointertag((uintptr_t) ptr);
     auto top_tag = extract_toptag((uintptr_t) ptr);
 
-    if (radix >= NON_NOOB_MIN_RADIX) // ignore uninstrumented pointers
+    if (power >= NON_NOOB_MIN_POWER) // ignore uninstrumented pointers
         return;
 
 #if TRACK_ARITH_STATS   // record OOB status for non-dereferenced arithmetic
     intptr_t origobj = noob_embed_inpointer_tag((uintptr_t) base, embedded_tag);
-    origobj &= ~((1ULL << radix) - 1);  // remove offset -> ptr to start of object
-    assert(origobj % (1UL << radix) == 0);
-    record_oob_status(origobj, 1UL << radix, base, __builtin_return_address(0)); // check if the base is coming from OOB
+    origobj &= ~((1ULL << power) - 1);  // remove offset -> ptr to start of object
+    assert(origobj % (1UL << power) == 0);
+    record_oob_status(origobj, 1UL << power, base, __builtin_return_address(0)); // check if the base is coming from OOB
     if (checkArith && !checkDeref) // non-dereferenced escape site, check if the escaping pointer is OOB
-        record_oob_status(origobj, 1UL << radix, ptr, __builtin_return_address(0));
+        record_oob_status(origobj, 1UL << power, ptr, __builtin_return_address(0));
 #endif
 
     if (!checkDeref) 
@@ -706,7 +706,7 @@ void noob_access_check(void* ptr, void* base, bool checkDeref, bool checkArith) 
             asm("int3");
 
         auto likely_base = noob_embed_inpointer_tag((uintptr_t) ptr, top_tag);
-        fprintf(stderr, "likely OOB offset %ld into object at %p (size %lu)\n", ((uintptr_t)ptr) - likely_base, noob_striptop((void*) likely_base), 1UL << radix);
+        fprintf(stderr, "likely OOB offset %ld into object at %p (size %lu)\n", ((uintptr_t)ptr) - likely_base, noob_striptop((void*) likely_base), 1UL << power);
 
         fprintf(stderr, "embedded_tag: %u\n", embedded_tag);
         fprintf(stderr, "top_tag: %u\n", top_tag);

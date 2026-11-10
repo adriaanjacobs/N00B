@@ -19,7 +19,7 @@
 #include <vector>
 
 extern "C" const void* noob_striptop(const void* ptr);
-extern "C" void noob_allocate_stacks(void** stack_array, uint8_t lowest_radix, uint8_t highest_radix);
+extern "C" void noob_allocate_stacks(void** stack_array, uint8_t lowest_power, uint8_t highest_power);
 extern "C" void* __libc_malloc(size_t size);
 
 static uintptr_t addr_of(const void* ptr) {
@@ -60,7 +60,7 @@ static void check_block(void* ptr, uint64_t size) {
     uintptr_t addr = addr_of(ptr);
     CHECK(is_noob(ptr));
     CHECK_EQ(malloc_usable_size(ptr), size);
-    CHECK_EQ(block_size(extract_radix(addr)), size);
+    CHECK_EQ(block_size(extract_power(addr)), size);
     CHECK_EQ(addr % size, 0u);
     CHECK_EQ(extract_offset(addr), 0u);
     unsigned iptag = extract_inpointertag(addr);
@@ -74,7 +74,7 @@ static void check_block(void* ptr, uint64_t size) {
     CHECK(extract_inpointertag(addr - 1) != iptag);
     CHECK(extract_inpointertag(addr + size) != iptag);
     // and N00B's arithmetic check: one past the start/end is still in the same arena
-    unsigned arena_shift = extract_radix(addr) + TAG_WIDTH;
+    unsigned arena_shift = extract_power(addr) + TAG_WIDTH;
     CHECK_EQ((addr + size) >> arena_shift, addr >> arena_shift);
     CHECK_EQ((addr - 1) >> arena_shift, addr >> arena_shift);
 #else
@@ -448,21 +448,21 @@ TEST(glibc_pointers) {
 }
 
 static void* stacks[64];
-static constexpr unsigned lowest_stack = std::max(4, NOOB_MIN_RADIX), highest_stack = 20;
+static constexpr unsigned lowest_stack = std::max(4, NOOB_MIN_POWER), highest_stack = 20;
 
 TEST(stacks_are_mapped) {
     noob_allocate_stacks(stacks, lowest_stack, highest_stack);
-    for (unsigned radix = lowest_stack; radix <= highest_stack; radix++) {
-        uintptr_t stack = (uintptr_t) stacks[radix];
-        CHECK_EQ(extract_radix(stack), radix);
+    for (unsigned power = lowest_stack; power <= highest_stack; power++) {
+        uintptr_t stack = (uintptr_t) stacks[power];
+        CHECK_EQ(extract_power(stack), power);
         CHECK_EQ(extract_toptag(stack), 0);
         CHECK_EQ(stack % NOOB_STACK_SIZE, 0u);
         ((volatile char*) stack)[0] = 1;
         ((volatile char*) stack)[NOOB_STACK_SIZE - 0x1001] = 1;
         // and the heap does not overlap it
-        void* ptr = malloc(1ULL << radix);
+        void* ptr = malloc(1ULL << power);
         uintptr_t addr = addr_of(ptr);
-        CHECK(addr + (1ULL << radix) <= stack || addr >= stack + NOOB_STACK_SIZE);
+        CHECK(addr + (1ULL << power) <= stack || addr >= stack + NOOB_STACK_SIZE);
         free(ptr);
     }
 }
@@ -514,8 +514,8 @@ TEST(free_unallocated_block) {
 
 // a N00B address no arena covers
 TEST(free_outside_arenas) {
-    uintptr_t radix = extract_radix(addr_of(malloc(16)));
-    uintptr_t far = size_region_base(radix) + size_region_size() / 2;
+    uintptr_t power = extract_power(addr_of(malloc(16)));
+    uintptr_t far = size_region_base(power) + size_region_size() / 2;
     expect_death([&] { free(tagged(far)); }, "Cannot find block");
 }
 
