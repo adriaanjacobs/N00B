@@ -96,7 +96,7 @@ void NOOBInstrumentationPass::extendNOOBLinkerScript(std::string& noobLinkerScri
                 suffix = "OCCUPIED";
             base_address += single_arena_size(radix);
             if (!isReserved)
-                assert(base_address % arith_area_size(radix) == 0); // optimized arithchecks expect this
+                assert(base_address % single_arena_size(radix) == 0); // optimized arithchecks expect this
             assert(base_address % 0x1000UL == 0); // should be page-aligned. otherwise just align it up I guess
             auto segmentName = llvm::formatv("noob_globals_radix{0}_{1}_{2}", radix, i, suffix).str();
             segmentNames.push_back(segmentName);
@@ -410,7 +410,6 @@ llvm::Value* NOOBInstrumentationPass::computePoisonMaskAtDerefSite(const CheckIn
     const auto radix = basePtrInfo.radix;
     if (checkInfo.shouldCheckArith()) {
         assert(CHECK_POINTER_ARITHMETIC);
-        static_assert(ARITH_LEEWAY_WIDTH == 0, "I did not account for non-zero leeway bits here");
         // common case: we check both arith & deref
         //  implement optimized instrumentation here, that checks arith & deref at once
         auto origObj = basePtrInfo.origObj;

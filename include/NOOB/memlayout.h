@@ -25,10 +25,6 @@ inline size_t single_arena_size(uint8_t radix) {
     return (1U << TAG_WIDTH) * block_size(radix);
 }
 
-inline size_t arith_area_size(uint8_t radix) {
-    return single_arena_size(radix) << ARITH_LEEWAY_WIDTH;
-}
-
 inline uint8_t extract_radix(uintptr_t ptr) {
     return ((ptr >> 42) + NOOB_MIN_RADIX) & UINT8_MAX;
 }

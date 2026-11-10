@@ -142,8 +142,7 @@ struct NOOBArena {
     // fresh blocks have never been allocated before
     //  they are, by definition, free
     std::bitset<NOOB_OBJS_PER_ARENA> fresh_status;
-    void* aritharea_base;
-    void* occupied_base;
+    void* base;
     const uint8_t radix;
 
     bool is_full() const {
@@ -155,11 +154,11 @@ struct NOOBArena {
     }
 
     bool contains(void* ptr) {
-        return arena_base((uintptr_t) ptr) == (uintptr_t) occupied_base;
+        return arena_base((uintptr_t) ptr) == (uintptr_t) base;
     }
 
     size_t idx_in_containing_size_region() const {
-        return arena_idx_in_size_region((uintptr_t) occupied_base, radix);
+        return arena_idx_in_size_region((uintptr_t) base, radix);
     }
 
     NOOBArena(uint8_t radix, void* location, bool is_suggestion = true) :
@@ -181,14 +180,12 @@ struct NOOBArena {
             assert(free_status.any()); // otherwise this arena is so small we just filled it with arithmetic padding
         }
 
-        aritharea_base = !is_suggestion ? location : mmap_arena_aritharea(radix, arith_area_size(radix), location);
-        // get rw access to the actual arena in the "middle"
-        occupied_base = (void*) (((uintptr_t) aritharea_base) + ARITH_LEEWAY_OCCUPIED_BITS * single_arena_size(radix));
-        if (is_suggestion)
-            ASSERT_ELSE_PERROR(mprotect(occupied_base, single_arena_size(radix), PROT_READ|PROT_WRITE) == 0);
+        base = !is_suggestion ? location : mmap_arena_aritharea(radix, single_arena_size(radix), location);
+        // get rw access to the arena
+        if (is_suggestion) // otherwise it's already RW
+            ASSERT_ELSE_PERROR(mprotect(base, single_arena_size(radix), PROT_READ|PROT_WRITE) == 0);
 
-        assert((uintptr_t) aritharea_base % single_arena_size(radix) == 0);
-        assert((uintptr_t) occupied_base % single_arena_size(radix) == 0);
+        assert((uintptr_t) base % single_arena_size(radix) == 0);
     }
 
     void* allocate(uint idx) {
@@ -197,7 +194,7 @@ struct NOOBArena {
         fresh_status[idx] = false;
 
         // calculate the address of the block at this idx
-        auto ptr = ((uintptr_t) occupied_base) + idx * block_size(radix);
+        auto ptr = ((uintptr_t) base) + idx * block_size(radix);
         assert(extract_radix(ptr) == radix);
 
 #if NOOB_TAG_POINTERS
@@ -219,7 +216,7 @@ struct NOOBArena {
     // the index of the allocated block `ptr` points to
     uint idx_of_allocated_block(void* ptr) const {
         auto lowestMSBs = extract_inpointertag((uintptr_t) ptr);
-        uint idx = lowestMSBs - extract_inpointertag((uintptr_t) occupied_base);
+        uint idx = lowestMSBs - extract_inpointertag((uintptr_t) base);
         assert(idx < free_status.size());
         assert(free_status[idx] == false && "Double free! This block is already free.");
         return idx;
@@ -251,7 +248,7 @@ struct NOOBSizeAllocator {
     void* figure_out_a_good_base_suggestion() {
         void* suggested_base = (void*) size_region_base(radix);
         for (auto& [_, arena] : arenas) 
-            suggested_base = (void*) ((uintptr_t) arena.occupied_base + single_arena_size(radix));
+            suggested_base = (void*) ((uintptr_t) arena.base + single_arena_size(radix));
         // for non-0x1000-aligned single_arena bases, align up
         suggested_base = __builtin_align_up(suggested_base, 0x1000);
 
@@ -642,7 +639,7 @@ static void check_ptr_arithmetic(void* ptr, void* base) {
     auto ptrint = (uintptr_t) ptr;
 
     auto radix = extract_radix(baseint);
-    auto mask_invariant_bits = (~static_cast<uint64_t>(TAG_T_MAX)) << (ARITH_LEEWAY_WIDTH + radix);
+    auto mask_invariant_bits = (~static_cast<uint64_t>(TAG_T_MAX)) << radix;
     auto arith_area_size = ~mask_invariant_bits;
     auto aritharea_base = baseint & mask_invariant_bits;
     auto offset = ptrint - aritharea_base;

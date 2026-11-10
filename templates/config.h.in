@@ -15,11 +15,6 @@ static_assert(NOOB_TOPTAG_START + TAG_WIDTH <= 64);
 #define NOOB_MAX_ADDR               (${NOOB_MAX_ADDR})
 #define NOOB_MAX_HEAP_RADIX         (std::min(42 - TAG_WIDTH /* don't overlap iptag w power */, NON_NOOB_MIN_RADIX - 1 /* fit size class into power field */))
 #define NOOB_MAX_ALLOC_SIZE         (1ULL << NOOB_MAX_HEAP_RADIX)
-
-#define ARITH_LEEWAY_WIDTH          (${ARITH_LEEWAY_WIDTH})
-static_assert(ARITH_LEEWAY_WIDTH == 0, "we don't need to permit additional arithmetic");
-#define ARITH_LEEWAY_OCCUPIED_BITS  (${ARITH_LEEWAY_OCCUPIED_BITS})
-static_assert(ARITH_LEEWAY_OCCUPIED_BITS < (1U << ARITH_LEEWAY_WIDTH));
 #define NOOB_STACK_SIZE             (${NOOB_STACK_SIZE})
 
 #cmakedefine01 CHECK_DEREFERENCE_SITES
