@@ -100,41 +100,23 @@ inline size_t arena_base(uintptr_t ptr) {
     return ptr;
 }
 
-// finds & returns an size-aligned mapping of size `size` containing `in_pointer_power` in the power bits
-static void* mmap_arena_aritharea(uint8_t in_pointer_power, size_t aritharea_size, void* suggested_location) {
-    assert(extract_power((uintptr_t) suggested_location) == in_pointer_power);
-    assert(aritharea_size >= 0x1000);
-    assert(aritharea_size % 0x1000 == 0);
-    assert(aritharea_size % 2 == 0);
-    assert(__builtin_is_aligned(suggested_location, aritharea_size));
-    assert(size_region_size() % aritharea_size == 0);
-    if (aritharea_size > single_arena_size(in_pointer_power))
-        assert(aritharea_size % single_arena_size(in_pointer_power) == 0);
-    else
-        assert(single_arena_size(in_pointer_power) % aritharea_size == 0);
-    auto align_to = std::max(aritharea_size, single_arena_size(in_pointer_power));
+// We mandate the use of the n00bloader, so that the whole N00B region is reserved up front
+// We keep that reservation here, and use mptrotect to carve out arenas. 
+//  In each size region, we place the N00B stack first (if any), then the heap arenas
+static uintptr_t noob_stack_base(uint8_t power) {
+    return size_region_base(power);
+}
 
-    // round-robin try out all the possibilities
-    auto aloc = (uintptr_t) suggested_location;
-    while (true) {
-        // check if available
-        auto possible_base = mmap64((void*) aloc, aritharea_size, PROT_NONE, MAP_ANON|MAP_PRIVATE|MAP_NORESERVE|MAP_FIXED_NOREPLACE, -1, 0);
-        if (possible_base != MAP_FAILED)
-            break;
-        ASSERT_ELSE_PERROR(errno == EEXIST);
+//  objects that are too large do not have N00B stacks
+static bool has_noob_stack(uint8_t power) {
+    return block_size(power) < NOOB_STACK_SIZE;
+}
 
-        // increment & mask
-        aloc += align_to;
-        aloc = size_region_base(in_pointer_power) + ((aloc - size_region_base(in_pointer_power)) % size_region_size());
-        
-        // if we've gone all the way around, then we couldn't find any possible mapping
-        assert(aloc != (uintptr_t) suggested_location && "No more VM space available");
-    }
-    // we've found one at aloc
-    assert((void*) aloc != MAP_FAILED);
-    assert(aloc % aritharea_size == 0);
-    assert(aloc % single_arena_size(in_pointer_power) == 0);
-    return (void*) aloc;
+static uintptr_t noob_heap_base(uint8_t power) {
+    auto base = size_region_base(power);
+    if (has_noob_stack(power)) // the heap starts after the stack
+        base = noob_stack_base(power) + NOOB_STACK_SIZE;
+    return __builtin_align_up(base, single_arena_size(power));
 }
 
 struct NOOBArena {
@@ -161,8 +143,9 @@ struct NOOBArena {
         return arena_idx_in_size_region((uintptr_t) base, power);
     }
 
-    NOOBArena(uint8_t power, void* location, bool is_suggestion = true) :
-        power{power}
+    // `base` must be accessible (RW) already here 
+    NOOBArena(uint8_t power, void* base) :
+        base{base}, power{power}
     {
         free_status.flip(); // set all to free
         fresh_status.flip(); // at first, all blocks are fresh
@@ -179,11 +162,6 @@ struct NOOBArena {
             }
             assert(free_status.any()); // otherwise this arena is so small we just filled it with arithmetic padding
         }
-
-        base = !is_suggestion ? location : mmap_arena_aritharea(power, single_arena_size(power), location);
-        // get rw access to the arena
-        if (is_suggestion) // otherwise it's already RW
-            ASSERT_ELSE_PERROR(mprotect(base, single_arena_size(power), PROT_READ|PROT_WRITE) == 0);
 
         assert((uintptr_t) base % single_arena_size(power) == 0);
     }
@@ -240,22 +218,13 @@ struct NOOBSizeAllocator {
     //  requires `arenas` iterators to be stable
     std::vector<decltype(arenas)::iterator> arenas_with_free_entries;
     const uint8_t power;
+    // new arenas are carved out of the size region, one after the other, starting here
+    uintptr_t next_arena_base;
 
     NOOBSizeAllocator(uint8_t power) : 
-        power{power}
+        power{power},
+        next_arena_base{noob_heap_base(power)}
     {}
-
-    void* figure_out_a_good_base_suggestion() {
-        void* suggested_base = (void*) size_region_base(power);
-        for (auto& [_, arena] : arenas) 
-            suggested_base = (void*) ((uintptr_t) arena.base + single_arena_size(power));
-        // for non-0x1000-aligned single_arena bases, align up
-        suggested_base = __builtin_align_up(suggested_base, 0x1000);
-
-        if (extract_power((uintptr_t) suggested_base) != power)
-            suggested_base = (void*) size_region_base(power);
-        return suggested_base;
-    }
 
     // returns {it: arena_it, bool: arena_definitely_has_fresh_blocks}
     std::pair<decltype(arenas)::iterator, bool> get_or_create_arena(bool prefer_fresh) {
@@ -276,21 +245,24 @@ struct NOOBSizeAllocator {
         // there are no free entries in any of the arenas, create a new one
         //  sometimes, we have to create more than one arena here to fill the minimum amount of memory we get from the OS
         auto new_arenas_to_create = 1;
-        auto multiarena_base = (uint8_t*) figure_out_a_good_base_suggestion();
-        bool multiarena = single_arena_size(power) < 0x1000;
-        if (multiarena) {
+        auto multiarena_size = single_arena_size(power);
+        bool do_multiarena = single_arena_size(power) < 0x1000;
+        if (do_multiarena) {
             assert(0x1000 % single_arena_size(power) == 0);
             new_arenas_to_create = 0x1000/single_arena_size(power);
-            multiarena_base = (uint8_t*) mmap_arena_aritharea(power, 0x1000, figure_out_a_good_base_suggestion());
-            ASSERT_ELSE_PERROR(mprotect(multiarena_base, 0x1000, PROT_READ|PROT_WRITE) == 0);
+            multiarena_size = 0x1000;
         }
+        auto multiarena_base = (uint8_t*) next_arena_base;
+        next_arena_base += multiarena_size;
+        assert(next_arena_base <= size_region_base(power) + size_region_size() && "No more VM space available");
+        ASSERT_ELSE_PERROR(mprotect(multiarena_base, multiarena_size, PROT_READ|PROT_WRITE) == 0);
 
         // iterate through the arena space. for non-multiarenas, this loop executes just once
         do {
             new_arenas_to_create--;
             void* base = multiarena_base + new_arenas_to_create * single_arena_size(power);
 
-            NOOBArena arena{power, base, !multiarena};
+            NOOBArena arena{power, base};
             // i have to explicitly compute this upfront since there is no standard function argument evaluation order
             auto arena_idx = arena.idx_in_containing_size_region(); 
             auto [it, inserted] = arenas.try_emplace(arena_idx, std::move(arena));
@@ -390,12 +362,7 @@ static void verify_noob_memlayout() {
         abort();
     }
 
-    // Unmap the reservation
-    if (munmap((void*) start, end - start) != 0) {
-        perror("munmap reserved region");
-        abort();
-    }
-    fprintf(stderr, "Verified and unmapped N00B reservation [0x%lx-0x%lx]\n", start, end);            
+    fprintf(stderr, "Verified N00B reservation [0x%lx-0x%lx]\n", start, end);            
 }
 
 // if we are linking into a hardened program, this function will be defined by the NOOB compiler
@@ -659,11 +626,11 @@ void noob_allocate_stacks(void** stack_array, uint8_t lowest_power, uint8_t high
     fprintf(stderr, "Allocating NOOB stacks between %d and %d...\n", lowest_power, highest_power);
     assert(highest_power >= lowest_power);
     assert(lowest_power >= std::max(3, NOOB_MIN_POWER) && "We don't map noobstacks for stack objects too small");
-    assert((1U << highest_power) < NOOB_STACK_SIZE && "We don't map noobstacks for objects > NOOB_STACK_SIZE");
+    assert(has_noob_stack(highest_power) && "We don't map noobstacks for objects > NOOB_STACK_SIZE");
     assert(highest_power < NON_NOOB_MIN_POWER);
     for (uint power = lowest_power; power <= highest_power; power++) {
-        // let's try to map this immediately at the start of the size region
-        auto stack = mmap_arena_aritharea(power, NOOB_STACK_SIZE, (void*) size_region_base(power));
+        auto stack = (void*) noob_stack_base(power);
+        assert(noob_stack_base(power) + NOOB_STACK_SIZE <= noob_heap_base(power) && "noob stack should not overleap the heap");
         assert(extract_power((uintptr_t) stack) == power);
         assert(extract_toptag((uintptr_t) stack) == 0); // stackptr shouldnt be toptagged
         // we leave a guard page at the end here to detect stack overflow

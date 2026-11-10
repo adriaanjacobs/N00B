@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <malloc.h>
+#include <sys/mman.h>
 
 #include <algorithm>
 #include <map>
@@ -471,6 +472,23 @@ TEST(stack_guard_page) {
     noob_allocate_stacks(stacks, lowest_stack, highest_stack);
     expect_death([] {
         ((volatile char*) stacks[lowest_stack])[NOOB_STACK_SIZE - 1] = 1;
+    }, "", SIGSEGV);
+}
+
+// N00Balloc keeps the loader's reservation of the N00B region, so nobody else can map memory there
+//  (it would decode as N00B memory)
+TEST(region_stays_reserved) {
+    keep(malloc(100));
+    for (unsigned power : {4u, 10u, 20u, 30u}) {
+        void* hint = (void*) (size_region_base(power) + size_region_size() / 2);
+        void* ptr = mmap(hint, 0x1000, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+        CHECK(ptr != MAP_FAILED);
+        CHECK(!is_noob(ptr));
+        munmap(ptr, 0x1000);
+    }
+    // the parts of the region we don't use are still inaccessible
+    expect_death([] {
+        ((volatile char*) size_region_base(10) + size_region_size() / 2)[0] = 1;
     }, "", SIGSEGV);
 }
 
