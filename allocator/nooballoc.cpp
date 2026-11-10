@@ -216,12 +216,17 @@ struct NOOBArena {
         return allocate(idx);
     }
 
-    void free(void* ptr) {
+    // the index of the allocated block `ptr` points to
+    uint idx_of_allocated_block(void* ptr) const {
         auto lowestMSBs = extract_inpointertag((uintptr_t) ptr);
         uint idx = lowestMSBs - extract_inpointertag((uintptr_t) occupied_base);
         assert(idx < free_status.size());
         assert(free_status[idx] == false && "Double free! This block is already free.");
-        free_status[idx] = true;
+        return idx;
+    }
+
+    void free(void* ptr) {
+        free_status[idx_of_allocated_block(ptr)] = true;
     }
 
     void* zalloc() {
@@ -312,10 +317,20 @@ struct NOOBSizeAllocator {
         return ret;
     }
 
-    void free(void* ptr) {
+    decltype(arenas)::iterator find_arena(void* ptr) {
         auto arena_idx = arena_idx_in_size_region((uintptr_t) noob_striptop(ptr));
         auto arena_it = arenas.find(arena_idx);
         assert(arena_it != arenas.end() && "Cannot find block to free in any arena??");
+        return arena_it;
+    }
+
+    // aborts unless `ptr` is a block that is currently allocated
+    void assert_is_allocated(void* ptr) {
+        find_arena(ptr)->second.idx_of_allocated_block(ptr);
+    }
+
+    void free(void* ptr) {
+        auto arena_it = find_arena(ptr);
         bool was_full = arena_it->second.is_full();
         arena_it->second.free(ptr);
         // if the arena was full, reintroduce it to the list of free arenas
@@ -486,8 +501,8 @@ struct NOOBAllocator {
         return getSizeAllocatorFor(nbytes).allocate();
     }
 
-    void free(void* ptr) {
-        auto radix = extract_radix((uintptr_t) ptr);
+    // aborts unless `ptr` points to the start of a block with a valid toptag
+    void assert_ptr_valid(void* ptr) {
 #if NOOB_TAG_POINTERS
         // now for a quick security check
         // check that it is still pointing to the original alloc
@@ -501,13 +516,19 @@ struct NOOBAllocator {
 #endif
         // check that it is pointing to the base of the alloc
         assert(extract_offset((uintptr_t) ptr) == 0);
+    }
 
+    void free(void* ptr) {
+        assert_ptr_valid(ptr);
         // now delegate to the relevant size allocator to mark as free
-        getSizeAllocatorForRadix(radix).free(ptr);
+        getSizeAllocatorForRadix(extract_radix((uintptr_t) ptr)).free(ptr);
     }
 
     void* realloc(void* oldptr, size_t newsize) {
-        auto oldsize = 1ULL << extract_radix((uintptr_t) oldptr);
+        assert_ptr_valid(oldptr);
+        auto radix = extract_radix((uintptr_t) oldptr);
+        getSizeAllocatorForRadix(radix).assert_is_allocated(oldptr);
+        auto oldsize = 1ULL << radix;
         if (oldsize >= newsize)
             return oldptr;
         auto newptr = allocate(newsize);

@@ -498,6 +498,47 @@ TEST(invalid_free) {
 #endif
 }
 
+// a pointer to the block at `addr`, as N00Balloc would have handed it out
+static void* tagged(uintptr_t addr) {
+#if NOOB_TAG_POINTERS
+    addr |= (uintptr_t) extract_inpointertag(addr) << NOOB_TOPTAG_START;
+#endif
+    return (void*) addr;
+}
+
+// a block in an existing arena that was never handed out
+TEST(free_unallocated_block) {
+    void* ptr = malloc(16);
+    expect_death([&] { free(tagged(addr_of(ptr) + 16 * 8)); }, "Double free");
+}
+
+// a N00B address no arena covers
+TEST(free_outside_arenas) {
+    uintptr_t radix = extract_radix(addr_of(malloc(16)));
+    uintptr_t far = size_region_base(radix) + size_region_size() / 2;
+    expect_death([&] { free(tagged(far)); }, "Cannot find block");
+}
+
+// realloc checks its argument like free does, even when the block doesn't need to move
+TEST(realloc_invalid_pointer) {
+    expect_death([] {
+        void* ptr = malloc(100);
+        keep(realloc((char*) ptr + 16, 10));
+    }, "extract_offset");
+#if NOOB_TAG_POINTERS && !COUNT_NOOB_FAILURES
+    expect_death([] {
+        void* ptr = malloc(100);
+        void* next = malloc(100);
+        keep(realloc((char*) ptr + (addr_of(next) - addr_of(ptr)), 10));
+    }, "freed_pointer_in_bounds");
+#endif
+    expect_death([] {
+        void* ptr = malloc(100);
+        free(ptr);
+        keep(realloc(ptr, 10));
+    }, "Double free");
+}
+
 int main(int argc, char** argv) {
     fprintf(stderr, "test_malloc: TW=%d toptag@%d tags=%d\n", TAG_WIDTH, NOOB_TOPTAG_START, NOOB_TAG_POINTERS);
     return run_tests(argc, argv);
