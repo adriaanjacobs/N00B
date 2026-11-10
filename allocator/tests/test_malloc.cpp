@@ -51,6 +51,7 @@ static uint64_t expected_size(size_t n) {
 }
 
 // the first and last blocks of every arena are never handed out (at least a cache line each)
+//  the first ones also hold the arena's metadata, so there may be more of those
 static unsigned reserved_blocks(uint64_t size) {
     return std::max<uint64_t>(1, 64 / size);
 }
@@ -117,8 +118,13 @@ TEST(every_block_index) {
             iptags.insert(extract_inpointertag(addr_of(ptr)));
             ptrs.push_back(ptr);
         }
-        CHECK_EQ(iptags.size(), (1U << TAG_WIDTH) - 2 * reserved_blocks(size));
-        CHECK_EQ(*iptags.begin(), reserved_blocks(size));
+        // a contiguous range of blocks is handed out...
+        unsigned first = *iptags.begin(), last = *iptags.rbegin();
+        CHECK_EQ(iptags.size(), last - first + 1);
+        CHECK_EQ(last, (1U << TAG_WIDTH) - 1 - reserved_blocks(size));
+        // ...and the metadata at the front takes at most two cache lines (or a single block)
+        CHECK(first >= reserved_blocks(size));
+        CHECK(first * size <= std::max<uint64_t>(size, 128));
         for (auto& ptr : ptrs)
             free(ptr);
     }
@@ -522,6 +528,20 @@ static void* tagged(uintptr_t addr) {
     addr |= (uintptr_t) extract_inpointertag(addr) << NOOB_TOPTAG_START;
 #endif
     return (void*) addr;
+}
+
+// the reserved first and last blocks of an arena are never handed out, so cannot be freed
+//  (the first ones hold the arena's metadata, which would be handed out next)
+TEST(free_reserved_block) {
+    for (size_t size : {16, 4096}) {
+        uintptr_t addr = addr_of(malloc(size - PAD_BY_ONE_BYTE));
+        size_t arena_size = single_arena_size(extract_power(addr));
+        uintptr_t arena = addr & ~(arena_size - 1);
+        uintptr_t last = arena + arena_size - size;
+        expect_death([&] { free(tagged(arena)); }, "reserved");
+        expect_death([&] { free(tagged(last)); }, "reserved");
+        expect_death([&] { keep(realloc(tagged(arena), 1)); }, "reserved");
+    }
 }
 
 // a block in an existing arena that was never handed out

@@ -18,10 +18,10 @@
 #endif
 #include <sys/syscall.h>
 
+#include <new>
 #include <vector>
 #include <bit>
 #include <bitset>
-#include <map>
 #include <functional>
 #include <algorithm>
 
@@ -84,15 +84,6 @@ void noob_print_ptr(const char* prefix, void* ptr) {
     fprintf(stderr, "\toffset: 0x%lx\n", ptrint & ((1U << extract_power(ptrint)) - 1));
 }
 
-size_t arena_idx_in_size_region(uintptr_t ptr, uint8_t power) {
-    return (ptr - size_region_base(power)) / single_arena_size(power);
-}
-
-size_t arena_idx_in_size_region(uintptr_t ptr) {
-    auto power = extract_power(ptr);
-    return arena_idx_in_size_region(ptr, power);
-}
-
 inline size_t arena_base(uintptr_t ptr) {
     auto power = extract_power(ptr);
     ptr &= (~0ULL >> (64 - NOOB_TOPTAG_START)); // clear the top bits
@@ -119,14 +110,12 @@ static uintptr_t noob_heap_base(uint8_t power) {
     return __builtin_align_up(base, single_arena_size(power));
 }
 
+// The NOOBArena metadata lives at the start of the arena area, in the first (reserved) block(s)
 struct NOOBArena {
     std::bitset<NOOB_OBJS_PER_ARENA> free_status;
     // fresh blocks have never been allocated before
     //  they are, by definition, free
     std::bitset<NOOB_OBJS_PER_ARENA> fresh_status;
-    void* base;
-    const uint8_t power;
-
     bool is_full() const {
         return free_status.none();
     }
@@ -135,36 +124,54 @@ struct NOOBArena {
         return fresh_status.any();
     }
 
-    bool contains(void* ptr) {
-        return arena_base((uintptr_t) ptr) == (uintptr_t) base;
+    uintptr_t base() const {
+        return (uintptr_t) this;
     }
 
-    size_t idx_in_containing_size_region() const {
-        return arena_idx_in_size_region((uintptr_t) base, power);
+    // extract the power of this arena from the arena base pointer
+    //  this helps save space so we can fit the N00BArena metadata into 64 bytes
+    uint8_t power() const {
+        return extract_power(base());
     }
 
-    // `base` must be accessible (RW) already here 
-    NOOBArena(uint8_t power, void* base) :
-        base{base}, power{power}
-    {
+    // (at least) the first and last cache line of every arena are never handed out
+    //  this is a poor man's way to ensure benign arithmetic-capable boundary objects
+    // the first blocks also hold this N00BArena
+    size_t num_reserved_front_blocks() const {
+        return __builtin_align_up(std::max(64UL, sizeof(NOOBArena)), block_size(power())) / block_size(power());
+    }
+
+    // at least 64B, or one block if that's larger
+    size_t num_reserved_back_blocks() const {
+        return std::max(1UL, 64UL / block_size(power()));
+    }
+
+    // constructed in place, at the start of its arena
+    NOOBArena(void* intended_base, uint8_t intended_power) { // args are for sanity check
+        assert(base() == (uintptr_t) intended_base && "NOOBArena constructed at the wrong address");
+        // everything we know (e.g. our power) is derived from our address
+        assert(power() == intended_power && "NOOBArena constructed in the wrong size region");
+        assert(base() % single_arena_size(power()) == 0 && "NOOBArena must be aligned to its arena size");
+
         free_status.flip(); // set all to free
         fresh_status.flip(); // at first, all blocks are fresh
 
-        {   // set (at least) the first and last cache line of every arena to "allocated"
-            //  this is a poor man's way to ensure benign arithmetic-capable boundary objects
-            auto num_indices = std::max(1UL, 64UL / (1UL << power));
-            for (uint i = 0; i < num_indices; i++) {
-                auto complementary_i = free_status.size() - 1 - i;
-                free_status[i] = false;
-                free_status[complementary_i] = false;
-                fresh_status[i] = false;
-                fresh_status[complementary_i] = false;
-            }
-            assert(free_status.any()); // otherwise this arena is so small we just filled it with arithmetic padding
+        // set the reserved blocks to "allocated" at the front and back
+        for (uint i = 0; i < num_reserved_front_blocks(); i++) {
+            free_status[i] = false;
+            fresh_status[i] = false;
         }
-
-        assert((uintptr_t) base % single_arena_size(power) == 0);
+        for (uint i = 0; i < num_reserved_back_blocks(); i++) {
+            auto reserved_obj_idx = free_status.size() - 1 - i;
+            free_status[reserved_obj_idx] = false;
+            fresh_status[reserved_obj_idx] = false;
+        }
+        assert(free_status.any()); // otherwise this arena is so small we just filled it with arithmetic padding
     }
+
+    // pin the arena in-place: moving/copying would invalidate the metadata
+    NOOBArena(const NOOBArena&) = delete;
+    NOOBArena& operator=(const NOOBArena&) = delete;
 
     void* allocate(uint idx) {
         // use this one
@@ -172,8 +179,8 @@ struct NOOBArena {
         fresh_status[idx] = false;
 
         // calculate the address of the block at this idx
-        auto ptr = ((uintptr_t) base) + idx * block_size(power);
-        assert(extract_power(ptr) == power);
+        auto ptr = base() + idx * block_size(power());
+        assert(extract_power(ptr) == power());
 
 #if NOOB_TAG_POINTERS
         // embed the lowestMSBs in the top bits now
@@ -194,9 +201,14 @@ struct NOOBArena {
     // the index of the allocated block `ptr` points to
     uint idx_of_allocated_block(void* ptr) const {
         auto lowestMSBs = extract_inpointertag((uintptr_t) ptr);
-        uint idx = lowestMSBs - extract_inpointertag((uintptr_t) base);
+        uint idx = lowestMSBs - extract_inpointertag(base());
+        
+        // sanity checks
         assert(idx < free_status.size());
+        bool is_reserved = idx < num_reserved_front_blocks() || idx >= free_status.size() - num_reserved_back_blocks();
+        assert(!is_reserved && "This is a reserved block, N00Balloc never handed it out.");
         assert(free_status[idx] == false && "Double free! This block is already free.");
+        
         return idx;
     }
 
@@ -210,15 +222,14 @@ struct NOOBArena {
         return allocate(idx);
     }
 };
+static_assert(sizeof(NOOBArena) <= 64); // max a cache line! -> no false sharing with objects
 
 struct NOOBSizeAllocator {
-    // quick lookup during `free`: map arena_idx to arena
-    std::map<uintptr_t, NOOBArena> arenas;
     // if there are any free arenas, they will be in the back here
-    //  requires `arenas` iterators to be stable
-    std::vector<decltype(arenas)::iterator> arenas_with_free_entries;
+    std::vector<NOOBArena*> arenas_with_free_entries;
     const uint8_t power;
     // new arenas are carved out of the size region, one after the other, starting here
+    //  so all arenas lie in [noob_heap_base(power), next_arena_base)
     uintptr_t next_arena_base;
 
     NOOBSizeAllocator(uint8_t power) : 
@@ -226,20 +237,20 @@ struct NOOBSizeAllocator {
         next_arena_base{noob_heap_base(power)}
     {}
 
-    // returns {it: arena_it, bool: arena_definitely_has_fresh_blocks}
-    std::pair<decltype(arenas)::iterator, bool> get_or_create_arena(bool prefer_fresh) {
+    // returns {ptr: arena, bool: arena_definitely_has_fresh_blocks}
+    std::pair<NOOBArena*, bool> get_or_create_arena(bool prefer_fresh) {
         if (prefer_fresh) {
             // first check whether we can find any fresh blocks that we dont have to zero
             for (auto it = arenas_with_free_entries.rbegin(); it != arenas_with_free_entries.rend(); it++) {
-                auto arena_it = *it;
-                if (arena_it->second.has_fresh_blocks())
-                    return {arena_it, true};
+                auto arena = *it;
+                if (arena->has_fresh_blocks())
+                    return {arena, true};
             }
         }
 
         // if we cannot find fresh blocks, or we dont care about freshness, just find a free block
         // if there are any free arenas, they'll be in the back of `arenas_with_free_entries`
-        if (!arenas_with_free_entries.empty() && !arenas_with_free_entries.back()->second.is_full())
+        if (!arenas_with_free_entries.empty() && !arenas_with_free_entries.back()->is_full())
             return {arenas_with_free_entries.back(), false};
 
         // there are no free entries in any of the arenas, create a new one
@@ -261,13 +272,8 @@ struct NOOBSizeAllocator {
         do {
             new_arenas_to_create--;
             void* base = multiarena_base + new_arenas_to_create * single_arena_size(power);
-
-            NOOBArena arena{power, base};
-            // i have to explicitly compute this upfront since there is no standard function argument evaluation order
-            auto arena_idx = arena.idx_in_containing_size_region(); 
-            auto [it, inserted] = arenas.try_emplace(arena_idx, std::move(arena));
-            assert(inserted);
-            arenas_with_free_entries.push_back(it);
+            // in-place construct the arena!
+            arenas_with_free_entries.push_back(new (base) NOOBArena{base, power});
 
         } while (new_arenas_to_create);
         
@@ -275,55 +281,54 @@ struct NOOBSizeAllocator {
     }
 
     void* allocate() {
-        auto arena_it = get_or_create_arena(false).first;
-        auto ret = arena_it->second.allocate();
+        auto arena = get_or_create_arena(false).first;
+        auto ret = arena->allocate();
         assert(ret);
         // if we just filled this arena, make sure it is removed from the free arenas
-        if (arena_it->second.is_full()) {
-            assert(arena_it == arenas_with_free_entries.back());
+        if (arena->is_full()) {
+            assert(arena == arenas_with_free_entries.back());
             arenas_with_free_entries.pop_back();
         }
         return ret;
     }
 
-    decltype(arenas)::iterator find_arena(void* ptr) {
-        auto arena_idx = arena_idx_in_size_region((uintptr_t) noob_striptop(ptr));
-        auto arena_it = arenas.find(arena_idx);
-        assert(arena_it != arenas.end() && "Cannot find block to free in any arena??");
-        return arena_it;
+    NOOBArena* find_arena(void* ptr) {
+        auto base = arena_base((uintptr_t) ptr);
+        assert(base >= noob_heap_base(power) && base < next_arena_base && "Cannot find block to free in any arena??");
+        return (NOOBArena*) base;
     }
 
     // aborts unless `ptr` is a block that is currently allocated
     void assert_is_allocated(void* ptr) {
-        find_arena(ptr)->second.idx_of_allocated_block(ptr);
+        find_arena(ptr)->idx_of_allocated_block(ptr);
     }
 
     void free(void* ptr) {
-        auto arena_it = find_arena(ptr);
-        bool was_full = arena_it->second.is_full();
-        arena_it->second.free(ptr);
+        auto arena = find_arena(ptr);
+        bool was_full = arena->is_full();
+        arena->free(ptr);
         // if the arena was full, reintroduce it to the list of free arenas
         if (was_full) 
-            arenas_with_free_entries.push_back(arena_it);
+            arenas_with_free_entries.push_back(arena);
     }
 
     void* zalloc() {
-        auto [_arena_it, is_definitely_fresh] = get_or_create_arena(true);
-        auto arena_it = _arena_it; // work around dump local binding clang bug
+        auto [_arena, is_definitely_fresh] = get_or_create_arena(true);
+        auto arena = _arena; // work around dump local binding clang bug
         defer ( // i'm definitely going to allocate, check _afterwards_ if i should remove the arena
-            if (arena_it->second.is_full()) {
+            if (arena->is_full()) {
                 // it's not necessarily the last one here!
-                auto it = std::find(arenas_with_free_entries.begin(), arenas_with_free_entries.end(), arena_it);
+                auto it = std::find(arenas_with_free_entries.begin(), arenas_with_free_entries.end(), arena);
                 assert(it != arenas_with_free_entries.end());
                 arenas_with_free_entries.erase(it);
             }
         );
 
         if (is_definitely_fresh) // we either found fresh blocks in this arena or we just created it
-            return arena_it->second.zalloc();
+            return arena->zalloc();
         
         // we found some non-fresh blocks that we still have to zero
-        auto block = arena_it->second.allocate();
+        auto block = arena->allocate();
         memset(noob_striptop(block), 0, block_size(power));
         return block;
     }
