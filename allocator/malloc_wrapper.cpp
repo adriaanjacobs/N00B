@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <malloc.h>
 #include <stdlib.h>
+#include <string.h>
 #include <assert.h>
 #include <dlfcn.h>
 
@@ -103,21 +104,41 @@ void* malloc(size_t nbytes) {
     IF_NOT_HOOKED(__libc_malloc(nbytes));
     if (!pad_size(nbytes, &nbytes))
         return fail_with(ENOMEM);
+    if (nbytes > NOOB_MAX_ALLOC_SIZE)
+        return __libc_malloc(nbytes);
     return LOGGED_CALL(noob_malloc, nbytes);
 }
 
 decltype(free) __libc_free;
 void free(void* ptr) {
+    // e.g. allocated before N00Balloc was initialized, or too large for it
+    if (noob_is_nonnoob((uintptr_t) ptr))
+        return __libc_free(ptr);
     IF_NOT_HOOKED(__libc_free(ptr));
     return LOGGED_CALL(noob_free, ptr);
 }
 
 decltype(realloc) __libc_realloc;
 void* realloc(void* oldptr, size_t newsize) {
+    // glibc's blocks stay glibc's. 
+    // i don't wanna deal with the weird potential performance instability of moving them
+    // maybe, technically, this is a massaging hole, since attackers could realloc until it gets "unprotected"
+    //  and then shrink it back, and now it's unprotected
+    if (oldptr && noob_is_nonnoob((uintptr_t) oldptr))
+        return __libc_realloc(oldptr, newsize);
     IF_NOT_HOOKED(__libc_realloc(oldptr, newsize));
     // (realloc to 0 bytes frees)
     if (newsize && !pad_size(newsize, &newsize))
         return fail_with(ENOMEM);
+    if (newsize > NOOB_MAX_ALLOC_SIZE) {
+        // grows beyond our largest supported size: move it to glibc
+        void* newptr = __libc_malloc(newsize);
+        if (newptr && oldptr) {
+            memcpy(newptr, noob_striptop(oldptr), noob_usable_size(oldptr));
+            noob_free(oldptr);
+        }
+        return newptr;
+    }
     return LOGGED_CALL(noob_realloc, oldptr, newsize);
 }
 
@@ -136,6 +157,8 @@ void* memalign(size_t alignment, size_t size) {
         return fail_with(EINVAL);
     if (!pad_size(size, &size))
         return fail_with(ENOMEM);
+    if (size > NOOB_MAX_ALLOC_SIZE || alignment > NOOB_MAX_ALLOC_SIZE)
+        return __libc_memalign(alignment, size);
     return LOGGED_CALL(noob_memalign, alignment, size);
 }
 
@@ -170,10 +193,14 @@ void* calloc(size_t nmemb, size_t size) {
     size_t nbytes;
     if (__builtin_mul_overflow(nmemb, size, &nbytes) || !pad_size(nbytes, &nbytes))
         return fail_with(ENOMEM);
+    if (nbytes > NOOB_MAX_ALLOC_SIZE)
+        return __libc_calloc(nmemb, size);
     return LOGGED_CALL(noob_calloc, nbytes);
 }
 
 size_t malloc_usable_size(void* ptr) {
+    if (!ptr || noob_is_nonnoob((uintptr_t) ptr))
+        return malloc_usable_size_fn()(ptr);
     IF_NOT_HOOKED(malloc_usable_size_fn()(ptr));
     return LOGGED_CALL(noob_usable_size, ptr);
 }

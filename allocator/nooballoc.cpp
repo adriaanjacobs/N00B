@@ -522,7 +522,7 @@ struct NOOBAllocator {
 };
 
 // never dealloc
-NOOBAllocator noob_allocator{(std::min(34, NON_NOOB_MIN_RADIX - 1))};
+NOOBAllocator noob_allocator{NOOB_MAX_HEAP_RADIX};
 
 void* noob_malloc(size_t nbytes) {
     assert(!hooked);

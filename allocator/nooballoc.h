@@ -14,6 +14,9 @@ T* noob_striptop(T* ptr) {
 
 void noob_non_allocating_printf(const char* fmt, ...);
 
+// does this pointer belong to N00B?
+bool noob_is_nonnoob(uintptr_t ptr);
+
 void noob_init(size_t max_radix, bool* inside);
 
 void* noob_malloc(size_t nbytes);

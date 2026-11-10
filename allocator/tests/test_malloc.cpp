@@ -20,6 +20,7 @@
 
 extern "C" const void* noob_striptop(const void* ptr);
 extern "C" void noob_allocate_stacks(void** stack_array, uint8_t lowest_radix, uint8_t highest_radix);
+extern "C" void* __libc_malloc(size_t size);
 
 static uintptr_t addr_of(const void* ptr) {
     return (uintptr_t) noob_striptop(ptr);
@@ -377,6 +378,73 @@ TEST(fork_child_allocates) {
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     for (void* ptr : ptrs)
         free(ptr);
+}
+
+TEST(too_large) {
+    // the largest block size is still N00B's...
+    void* ptr = malloc(NOOB_MAX_ALLOC_SIZE - PAD_BY_ONE_BYTE);
+    check_block(ptr, NOOB_MAX_ALLOC_SIZE);
+    free(ptr);
+    // ...anything larger is glibc's (which may well fail)
+    ptr = keep(malloc(NOOB_MAX_ALLOC_SIZE + 1));
+    CHECK(!ptr || !is_noob(ptr));
+    free(ptr);
+    ptr = keep(calloc(1, NOOB_MAX_ALLOC_SIZE + 1));
+    CHECK(!ptr || !is_noob(ptr));
+    free(ptr);
+    ptr = keep(memalign(64, NOOB_MAX_ALLOC_SIZE + 1));
+    CHECK(!ptr || !is_noob(ptr));
+    free(ptr);
+    volatile size_t huge_align = NOOB_MAX_ALLOC_SIZE * 2;
+    ptr = keep(memalign(huge_align, 64));
+    CHECK(!ptr || !is_noob(ptr));
+    free(ptr);
+
+    // requests nobody can serve fail with ENOMEM
+    errno = 0;
+    CHECK(!keep(malloc(SIZE_MAX / 2)));
+    CHECK_EQ(errno, ENOMEM);
+    errno = 0;
+    CHECK(!keep(calloc(1, SIZE_MAX / 2)));
+    CHECK_EQ(errno, ENOMEM);
+    errno = 0;
+    CHECK(!keep(memalign(64, SIZE_MAX / 2)));
+    CHECK_EQ(errno, ENOMEM);
+    ptr = nullptr;
+    CHECK_EQ(posix_memalign(&ptr, 64, SIZE_MAX / 2), ENOMEM);
+    CHECK(!ptr);
+
+    // growing a N00B block beyond the largest block size moves it to glibc
+    ptr = malloc(100);
+    fill(ptr, 100);
+    uintptr_t old_addr = addr_of(ptr);
+    void* grown = realloc(ptr, NOOB_MAX_ALLOC_SIZE + 1);
+    if (grown) {
+        CHECK(!is_noob(grown));
+        FOR_SAMPLED_BYTES(i, 100)
+            CHECK_EQ(((unsigned char*) grown)[i], pattern(old_addr, i));
+        free(grown);
+    } else {
+        free(ptr);
+    }
+}
+
+// e.g. allocated before N00Balloc was initialized, or too large for it
+TEST(glibc_pointers) {
+    auto* ptr = (char*) __libc_malloc(100);
+    CHECK(!is_noob(ptr));
+    CHECK(malloc_usable_size(ptr) >= 100);
+    memset(ptr, 1, 100);
+    // stays glibc's when reallocated
+    ptr = (char*) realloc(ptr, 1000);
+    CHECK(!is_noob(ptr));
+    CHECK_EQ(ptr[99], 1);
+    ptr = (char*) realloc(ptr, 10);
+    CHECK(!is_noob(ptr));
+    CHECK_EQ(ptr[9], 1);
+    free(ptr);
+    CHECK(!realloc(__libc_malloc(10), 0));
+    CHECK_EQ(malloc_usable_size(nullptr), 0u);
 }
 
 static void* stacks[64];
