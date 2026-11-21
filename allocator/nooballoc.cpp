@@ -110,6 +110,12 @@ static uintptr_t noob_heap_base(uint8_t power) {
     return __builtin_align_up(base, single_arena_size(power));
 }
 
+// one alloc
+struct NOOBBlock {
+    void* ptr;
+    bool is_definitely_zero;
+};
+
 // The NOOBArena metadata lives at the start of the arena area, in the first (reserved) block(s)
 struct NOOBArena {
     std::bitset<NOOB_OBJS_PER_ARENA> free_status;
@@ -118,10 +124,6 @@ struct NOOBArena {
     std::bitset<NOOB_OBJS_PER_ARENA> fresh_status;
     bool is_full() const {
         return free_status.none();
-    }
-
-    bool has_fresh_blocks() const {
-        return fresh_status.any();
     }
 
     uintptr_t base() const {
@@ -173,9 +175,10 @@ struct NOOBArena {
     NOOBArena(const NOOBArena&) = delete;
     NOOBArena& operator=(const NOOBArena&) = delete;
 
-    void* allocate(uint idx) {
+    NOOBBlock allocate_at(uint idx) {
         // use this one
         free_status[idx] = false;
+        bool was_fresh = fresh_status[idx];
         fresh_status[idx] = false;
 
         // calculate the address of the block at this idx
@@ -189,13 +192,13 @@ struct NOOBArena {
         auto topmask = static_cast<uint64_t>(iptag) << NOOB_TOPTAG_START;
         ptr |= topmask;
 #endif
-        return (void*) ptr;
+        return {(void*) ptr, was_fresh};
     }
 
-    void* allocate() {
+    NOOBBlock allocate() {
         auto idx = free_status._Find_first();
         assert(idx < free_status.size());
-        return allocate(idx);
+        return allocate_at(idx);
     }
 
     // the index of the allocated block `ptr` points to
@@ -215,12 +218,6 @@ struct NOOBArena {
     void free(void* ptr) {
         free_status[idx_of_allocated_block(ptr)] = true;
     }
-
-    void* zalloc() {
-        auto idx = fresh_status._Find_first();
-        assert(idx < fresh_status.size());
-        return allocate(idx);
-    }
 };
 static_assert(sizeof(NOOBArena) <= 64); // max a cache line! -> no false sharing with objects
 
@@ -237,21 +234,10 @@ struct NOOBSizeAllocator {
         next_arena_base{noob_heap_base(power)}
     {}
 
-    // returns {ptr: arena, bool: arena_definitely_has_fresh_blocks}
-    std::pair<NOOBArena*, bool> get_or_create_arena(bool prefer_fresh) {
-        if (prefer_fresh) {
-            // first check whether we can find any fresh blocks that we dont have to zero
-            for (auto it = arenas_with_free_entries.rbegin(); it != arenas_with_free_entries.rend(); it++) {
-                auto arena = *it;
-                if (arena->has_fresh_blocks())
-                    return {arena, true};
-            }
-        }
-
-        // if we cannot find fresh blocks, or we dont care about freshness, just find a free block
+    NOOBArena* get_or_create_arena() {
         // if there are any free arenas, they'll be in the back of `arenas_with_free_entries`
         if (!arenas_with_free_entries.empty() && !arenas_with_free_entries.back()->is_full())
-            return {arenas_with_free_entries.back(), false};
+            return arenas_with_free_entries.back();
 
         // there are no free entries in any of the arenas, create a new one
         //  sometimes, we have to create more than one arena here to fill the minimum amount of memory we get from the OS
@@ -277,13 +263,13 @@ struct NOOBSizeAllocator {
 
         } while (new_arenas_to_create);
         
-        return {arenas_with_free_entries.back(), true};
+        return arenas_with_free_entries.back();
     }
 
-    void* allocate() {
-        auto arena = get_or_create_arena(false).first;
+    NOOBBlock allocate() {
+        auto arena = get_or_create_arena();
         auto ret = arena->allocate();
-        assert(ret);
+        assert(ret.ptr);
         // if we just filled this arena, make sure it is removed from the free arenas
         if (arena->is_full()) {
             assert(arena == arenas_with_free_entries.back());
@@ -312,25 +298,15 @@ struct NOOBSizeAllocator {
             arenas_with_free_entries.push_back(arena);
     }
 
+    // zalloc and malloc take the same block now
     void* zalloc() {
-        auto [_arena, is_definitely_fresh] = get_or_create_arena(true);
-        auto arena = _arena; // work around dump local binding clang bug
-        defer ( // i'm definitely going to allocate, check _afterwards_ if i should remove the arena
-            if (arena->is_full()) {
-                // it's not necessarily the last one here!
-                auto it = std::find(arenas_with_free_entries.begin(), arenas_with_free_entries.end(), arena);
-                assert(it != arenas_with_free_entries.end());
-                arenas_with_free_entries.erase(it);
-            }
-        );
-
-        if (is_definitely_fresh) // we either found fresh blocks in this arena or we just created it
-            return arena->zalloc();
+        auto block = allocate();
+        if (!block.is_definitely_zero) {
+            memset(noob_striptop(block.ptr), 0, block_size(power));
+            block.is_definitely_zero = true;
+        }
         
-        // we found some non-fresh blocks that we still have to zero
-        auto block = arena->allocate();
-        memset(noob_striptop(block), 0, block_size(power));
-        return block;
+        return block.ptr;
     }
 };
 
@@ -467,7 +443,7 @@ struct NOOBAllocator {
     }
 
     void* allocate(size_t nbytes) {
-        return getSizeAllocatorFor(nbytes).allocate();
+        return getSizeAllocatorFor(nbytes).allocate().ptr;
     }
 
     // aborts unless `ptr` points to the start of a block with a valid toptag

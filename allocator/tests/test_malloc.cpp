@@ -213,6 +213,32 @@ TEST(calloc_zeroes) {
     }
 }
 
+// calloc skips zeroing blocks that were never handed out: blocks malloc'ed (and dirtied) and freed in
+//  between must not count as such
+TEST(calloc_after_malloc) {
+    std::mt19937_64 rng{11};
+    for (size_t n : {16, 64, 4096}) {
+        std::vector<void*> ptrs;
+        for (int i = 0; i < 2000; i++) {
+            if (!ptrs.empty() && rng() % 4 == 0) {
+                // free a random one, so both fresh and recycled blocks are handed out
+                std::swap(ptrs[rng() % ptrs.size()], ptrs.back());
+                free(ptrs.back());
+                ptrs.pop_back();
+            }
+            bool zeroed = rng() % 2;
+            auto* ptr = (char*) (zeroed ? calloc(1, n) : malloc(n));
+            if (zeroed)
+                for (size_t j = 0; j < n; j++)
+                    CHECK_EQ(ptr[j], 0);
+            memset(ptr, 0xab, n);
+            ptrs.push_back(ptr);
+        }
+        for (void* ptr : ptrs)
+            free(ptr);
+    }
+}
+
 TEST(realloc_semantics) {
     CHECK(!realloc(malloc(10), 0));
     void* ptr = realloc(nullptr, 10);
