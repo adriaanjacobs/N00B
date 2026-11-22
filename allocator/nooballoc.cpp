@@ -426,11 +426,6 @@ struct NOOBAllocator {
         hooked = true;
     }
 
-    ~NOOBAllocator() {
-        // ensure that our deallocation will not trigger a bunch of recursive `free` invocations
-        hooked = false;
-    }
-
     NOOBSizeAllocator& getSizeAllocatorForPower(uint8_t power) {
         size_t index = power - min_power;
         return per_size_allocators.at(index);
@@ -487,8 +482,8 @@ struct NOOBAllocator {
     }
 };
 
-// never dealloc
-NOOBAllocator noob_allocator{NOOB_MAX_HEAP_POWER};
+// never destroyed
+NOOBAllocator& noob_allocator = *new NOOBAllocator{NOOB_MAX_HEAP_POWER};
 
 void* noob_malloc(size_t nbytes) {
     assert(!hooked);

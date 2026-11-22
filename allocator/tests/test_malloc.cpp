@@ -413,6 +413,22 @@ TEST(fork_child_allocates) {
         free(ptr);
 }
 
+// freed by libexit_helper.so's static destructor, which runs after N00Balloc's
+extern void* free_at_exit;
+
+// the program allocates and frees while it exits, after N00Balloc's static destructors ran
+//  (e.g. a library that was set up before N00Balloc, and so is torn down after it)
+TEST(allocate_during_exit) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        free_at_exit = malloc(64);
+        exit(0); // (not _exit: this runs the static destructors)
+    }
+    int status;
+    CHECK_EQ(waitpid(pid, &status, 0), pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 TEST(too_large) {
     // the largest block size is still N00B's...
     void* ptr = malloc(NOOB_MAX_ALLOC_SIZE - PAD_BY_ONE_BYTE);
