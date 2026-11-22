@@ -32,8 +32,6 @@
 
 LAZY_DLSYM_FN(malloc_usable_size);
 
-bool hooked = false;
-
 struct unhook_scope {
     const bool oldval;
 

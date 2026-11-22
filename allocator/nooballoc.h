@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-extern bool hooked;
+inline constinit thread_local bool hooked __attribute__((tls_model("initial-exec"))) = false;
 
 template<typename T>
 T* noob_striptop(T* ptr) {
