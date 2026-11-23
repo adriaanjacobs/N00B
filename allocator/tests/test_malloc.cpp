@@ -125,6 +125,8 @@ TEST(every_block_index) {
         // ...and the metadata at the front takes at most two cache lines (or a single block)
         CHECK(first >= reserved_blocks(size));
         CHECK(first * size <= std::max<uint64_t>(size, 128));
+        // ...of its own: no object shares a cache line with it
+        CHECK_EQ(first * size % 64, 0u);
         for (auto& ptr : ptrs)
             free(ptr);
     }

@@ -14,6 +14,7 @@ function(noob_test name)
 endfunction()
 
 noob_test(test_malloc test_malloc.cpp)
+noob_test(test_threads test_threads.cpp)
 
 # set up before N00Balloc, so torn down after it: linked after nooballoc (glibc sets libraries up in reverse order)
 add_library(exit_helper SHARED exit_helper.cpp)

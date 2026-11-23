@@ -149,12 +149,18 @@ public:
     }
 };
 
+struct NOOBSizeAllocator;
+
 // The NOOBArena metadata lives at the start of the arena area, in the first (reserved) block(s)
 struct NOOBArena {
     std::bitset<NOOB_OBJS_PER_ARENA> free_status;
     // fresh blocks have never been allocated before
     //  they are, by definition, free
     std::bitset<NOOB_OBJS_PER_ARENA> fresh_status;
+    // the size allocator that created this arena
+    NOOBSizeAllocator* const owner;
+    
+    
     bool is_full() const {
         return free_status.none();
     }
@@ -164,16 +170,16 @@ struct NOOBArena {
     }
 
     // extract the power of this arena from the arena base pointer
-    //  this helps save space so we can fit the N00BArena metadata into 64 bytes
+    //  this helps save space so we can fit the N00BArena metadata into the arena header
     uint8_t power() const {
         return extract_power(base());
     }
 
     // (at least) the first and last cache line of every arena are never handed out
     //  this is a poor man's way to ensure benign arithmetic-capable boundary objects
-    // the first blocks also hold this N00BArena
+    // the first blocks also hold this N00BArena object
     size_t num_reserved_front_blocks() const {
-        return __builtin_align_up(std::max(64UL, sizeof(NOOBArena)), block_size(power())) / block_size(power());
+        return __builtin_align_up(__builtin_align_up(sizeof(NOOBArena), 64UL), block_size(power())) / block_size(power());
     }
 
     // at least 64B, or one block if that's larger
@@ -182,7 +188,9 @@ struct NOOBArena {
     }
 
     // constructed in place, at the start of its arena
-    NOOBArena(void* intended_base, uint8_t intended_power) { // args are for sanity check
+    NOOBArena(void* intended_base, uint8_t intended_power, NOOBSizeAllocator* owner) : // args are for sanity check
+        owner{owner}
+    {
         assert(base() == (uintptr_t) intended_base && "NOOBArena constructed at the wrong address");
         // everything we know (e.g. our power) is derived from our address
         assert(power() == intended_power && "NOOBArena constructed in the wrong size region");
@@ -252,7 +260,7 @@ struct NOOBArena {
         free_status[idx_of_allocated_block(ptr)] = true;
     }
 };
-static_assert(sizeof(NOOBArena) <= 64); // max a cache line! -> no false sharing with objects
+static_assert(sizeof(NOOBArena) <= 128); // max two cache lines! -> no false sharing with objects
 
 struct NOOBSizeAllocator {
     // if there are any free arenas, they will be in the back here
@@ -288,7 +296,7 @@ struct NOOBSizeAllocator {
             new_arenas_to_create--;
             void* base = multiarena_base + new_arenas_to_create * single_arena_size(power);
             // in-place construct the arena!
-            arenas_with_free_entries.push_back(new (base) NOOBArena{base, power});
+            arenas_with_free_entries.push_back(new (base) NOOBArena{base, power, this});
 
         } while (new_arenas_to_create);
         
@@ -310,7 +318,10 @@ struct NOOBSizeAllocator {
     NOOBArena* find_arena(void* ptr) {
         auto base = arena_base((uintptr_t) ptr);
         assert(region_man.contains(power, base) && "Cannot find block to free in any arena??");
-        return (NOOBArena*) base;
+        auto arena = (NOOBArena*) base;
+        // FIXME: blocks of other threads' arenas
+        assert(arena->owner == this && "Not supported yet: a block of another thread");
+        return arena;
     }
 
     // aborts unless `ptr` is a block that is currently allocated
