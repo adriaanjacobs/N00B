@@ -9,6 +9,8 @@
 #include <pthread.h>
 
 #include <algorithm>
+#include <atomic>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <random>
@@ -49,15 +51,16 @@ static void fill(const Obj& o) {
         p[i] = (char) (o.token * 131 + i);
 }
 
-static void verify(const Obj& o) {
+// (only the first `prefix` bytes, e.g. those that survived a realloc)
+static void verify(const Obj& o, size_t prefix = SIZE_MAX) {
     char* p = mem(o.ptr);
-    for (size_t i = 0; i < o.n; i += (i < 32 || i + 32 >= o.n) ? 1 : 251)
+    for (size_t i = 0; i < std::min(o.n, prefix); i += (i < 32 || i + 32 >= o.n) ? 1 : 251)
         CHECK_EQ(p[i], (char) (o.token * 131 + i));
 }
 
-static Obj make(std::mt19937_64& rng) {
+static Obj make(std::mt19937_64& rng, unsigned max_log2 = 14) {
     Obj o;
-    o.n = random_size(rng, 14);
+    o.n = random_size(rng, max_log2);
     o.ptr = rng() % 10 ? malloc(o.n) : calloc(1, o.n);
     CHECK(o.ptr);
     CHECK(malloc_usable_size(o.ptr) >= o.n);
@@ -70,6 +73,26 @@ static void release(const Obj& o) {
     verify(o);
     free(o.ptr);
 }
+
+// a mutex-protected queue of objects, to pass them between threads
+struct Queue {
+    std::mutex lock;
+    std::deque<Obj> objs;
+
+    void push(const Obj& o) {
+        std::lock_guard guard{lock};
+        objs.push_back(o);
+    }
+
+    bool pop(Obj& o) {
+        std::lock_guard guard{lock};
+        if (objs.empty())
+            return false;
+        o = objs.front();
+        objs.pop_front();
+        return true;
+    }
+};
 
 // other threads allocate from N00Balloc too, not only the main thread
 TEST(threads_allocate_from_noob) {
@@ -84,7 +107,6 @@ TEST(threads_allocate_from_noob) {
 TEST(threads_use_their_own_arenas) {
     std::mutex lock;
     std::vector<uintptr_t> arenas;
-    arenas.reserve(4); // (grown on this thread: freeing across threads isn't supported yet)
     run_threads(4, [&](int) {
         void* ptr = malloc(64);
         std::lock_guard guard{lock};
@@ -120,7 +142,6 @@ TEST(independent_threads) {
 TEST(concurrent_arena_creation) {
     std::mutex lock;
     std::vector<std::pair<uintptr_t, size_t>> blocks;
-    blocks.reserve(16 * 200); // (grown on this thread: freeing across threads isn't supported yet)
     run_threads(16, [&](int t) {
         std::vector<std::pair<uintptr_t, size_t>> mine;
         for (int i = 0; i < 200; i++) {
@@ -138,16 +159,113 @@ TEST(concurrent_arena_creation) {
         CHECK(blocks[i - 1].first + blocks[i - 1].second <= blocks[i].first);
 }
 
-// FIXME: not supported yet, so it must fail loudly (rather than corrupt the other thread's arena)
-TEST(free_from_another_thread) {
+// a block freed by another thread is reused by the thread that allocated it
+TEST(remote_frees_are_reused) {
+    void* ptr = malloc(64);
+    uintptr_t addr = (uintptr_t) mem(ptr);
+    run_threads(1, [&](int) { free(ptr); });
+    // (at the latest when its arena fills up)
+    std::vector<void*> ptrs;
+    bool reused = false;
+    for (int i = 0; i < (1 << TAG_WIDTH) && !reused; i++) {
+        ptrs.push_back(malloc(64));
+        reused = (uintptr_t) mem(ptrs.back()) == addr;
+    }
+    CHECK(reused);
+    for (auto p : ptrs)
+        free(p);
+}
+
+// objects allocated by some threads, freed by others
+TEST(producer_consumer) {
+    for (int round = 0; round < 3; round++) {
+        Queue queue;
+        std::atomic<int> producers_left{4};
+        run_threads(8, [&](int t) {
+            std::mt19937_64 rng(t + 1000 * round);
+            if (t < 4) {
+                for (int i = 0; i < 50000; i++)
+                    queue.push(make(rng, 12));
+                producers_left--;
+            } else {
+                Obj o;
+                while (true) {
+                    // (read before popping: once no producer is left, an empty queue stays empty)
+                    bool done = producers_left == 0;
+                    if (queue.pop(o))
+                        release(o);
+                    else if (done)
+                        break;
+                }
+            }
+        });
+    }
+}
+
+// two threads that each free the other's objects
+TEST(ping_pong) {
+    Queue to[2];
+    run_threads(2, [&](int t) {
+        std::mt19937_64 rng(t);
+        for (int i = 0; i < 100000; i++) {
+            to[1 - t].push(make(rng, 9));
+            Obj o;
+            if (to[t].pop(o))
+                release(o);
+        }
+    });
+    Obj o;
+    for (auto& q : to)
+        while (q.pop(o))
+            release(o);
+}
+
+// objects allocated by one thread, reallocated (grown and shrunk) and freed by others
+TEST(realloc_across_threads) {
+    Queue queue;
+    std::atomic<int> producers_left{2};
+    run_threads(4, [&](int t) {
+        std::mt19937_64 rng(t);
+        if (t < 2) {
+            for (int i = 0; i < 20000; i++)
+                queue.push(make(rng, 10));
+            producers_left--;
+        } else {
+            Obj o;
+            while (true) {
+                bool done = producers_left == 0;
+                if (!queue.pop(o)) {
+                    if (done)
+                        break;
+                    continue;
+                }
+                verify(o);
+                size_t n = random_size(rng, 12);
+                o.ptr = realloc(o.ptr, n);
+                CHECK(o.ptr);
+                verify(o, n);
+                o.n = n;
+                fill(o);
+                release(o);
+            }
+        }
+    });
+}
+
+// a double free is still detected when the frees happen on different threads
+//  (like on a single thread: unless the block was handed out again in between)
+TEST(double_free_across_threads) {
+    // freed by another thread twice
     expect_death([] {
-        void* ptr = malloc(64);
+        void* ptr = malloc(48);
+        run_threads(1, [&](int) { free(ptr); free(ptr); });
+    }, "Double free");
+    // freed by another thread, then by the owner
+    expect_death([] {
+        void* ptr = malloc(48);
         run_threads(1, [&](int) { free(ptr); });
-    }, "Not supported yet: a block of another thread");
-    expect_death([] {
-        void* ptr = malloc(64);
-        run_threads(1, [&](int) { free(realloc(ptr, 32)); });
-    }, "Not supported yet: a block of another thread");
+        free(ptr);
+    }, "Double free");
 }
 
 int main(int argc, char** argv) {
