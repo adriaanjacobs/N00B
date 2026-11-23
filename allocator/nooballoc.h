@@ -5,7 +5,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
-inline constinit thread_local bool hooked __attribute__((tls_model("initial-exec"))) = false;
+#include <atomic>
+
+// global hook of the entire allocator (across all threads)
+//  we flip this to `true` once after setup
+inline std::atomic<bool> hooked = false;
+static_assert(decltype(hooked)::is_always_lock_free); 
+// per-thread flag whether we are currently inside N00Balloc
+inline thread_local bool noob_inside = false;
 
 template<typename T>
 T* noob_striptop(T* ptr) {

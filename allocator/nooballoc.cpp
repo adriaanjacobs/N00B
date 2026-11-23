@@ -125,7 +125,7 @@ class NOOBRegionManager {
     // map size class to next free region
     //  each region starts mapping arenas at noob_heap_base
     std::array<std::atomic<uintptr_t>, num_size_classes> next_arena_base;
-    static_assert(std::atomic<uintptr_t>::is_always_lock_free);
+    static_assert(std::remove_reference_t<decltype(next_arena_base[0])>::is_always_lock_free);
 
 public:
     NOOBRegionManager() {
@@ -533,19 +533,19 @@ struct NOOBAllocator {
 NOOBAllocator& noob_allocator = *new NOOBAllocator{NOOB_MAX_HEAP_POWER};
 
 void* noob_malloc(size_t nbytes) {
-    assert(!hooked);
+    assert(noob_inside);
     return noob_allocator.curthread().allocate(nbytes);
 }
 
 void noob_free(void* ptr) {
-    assert(!hooked);
+    assert(noob_inside);
     if (!ptr)
         return;
     noob_allocator.curthread().free(ptr);
 }
 
 void* noob_realloc(void* oldptr, size_t newsize) {
-    assert(!hooked);
+    assert(noob_inside);
     if (!oldptr)
         return noob_allocator.curthread().allocate(newsize);
     if (!newsize) {
@@ -556,19 +556,19 @@ void* noob_realloc(void* oldptr, size_t newsize) {
 }
 
 void* noob_memalign(size_t alignment, size_t size) {
-    assert(!hooked);
+    assert(noob_inside);
     assert(std::popcount(alignment) == 1); // pow2. might fail if 0
     size = std::max(alignment, std::bit_ceil(size));
     return noob_allocator.curthread().allocate(size);
 }
 
 void* noob_calloc(size_t nbytes) {
-    assert(!hooked);
+    assert(noob_inside);
     return noob_allocator.curthread().zalloc(nbytes);
 }
 
 size_t noob_usable_size(void* ptr) {
-    assert(!hooked);
+    assert(noob_inside);
     auto power = extract_power((uintptr_t) ptr);
     return 1ULL << power;
 }

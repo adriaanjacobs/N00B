@@ -32,25 +32,22 @@
 
 LAZY_DLSYM_FN(malloc_usable_size);
 
-struct unhook_scope {
-    const bool oldval;
-
-    unhook_scope () :
-        oldval{hooked}
-    {
-        hooked = false;
+struct inside_noob_scope {
+    inside_noob_scope () {
+        assert(!noob_inside); // flag recursive noob entries
+        noob_inside = true;
     }
 
-    ~unhook_scope () {
-        assert(!hooked);
-        hooked = oldval;
+    ~inside_noob_scope () {
+        assert(noob_inside);
+        noob_inside = false;
     }
 };
 
-#define IF_NOT_HOOKED(expr)    \
-    if (!hooked)                \
-        return expr;            \
-    unhook_scope guard{};
+#define IF_NOT_N00BALLOC(expr)             \
+    if (!hooked || noob_inside)         \
+        return expr;                    \
+    inside_noob_scope guard{};
 
 template<typename Func, typename... Args>
 std::invoke_result_t<Func, Args...> 
@@ -99,7 +96,7 @@ static bool pad_size(size_t nbytes, size_t* out) {
 
 decltype(malloc) __libc_malloc;
 void* malloc(size_t nbytes) {
-    IF_NOT_HOOKED(__libc_malloc(nbytes));
+    IF_NOT_N00BALLOC(__libc_malloc(nbytes));
     if (!pad_size(nbytes, &nbytes))
         return fail_with(ENOMEM);
     if (nbytes > NOOB_MAX_ALLOC_SIZE)
@@ -112,7 +109,7 @@ void free(void* ptr) {
     // e.g. allocated before N00Balloc was initialized, or too large for it
     if (noob_is_nonnoob((uintptr_t) ptr))
         return __libc_free(ptr);
-    IF_NOT_HOOKED(__libc_free(ptr));
+    IF_NOT_N00BALLOC(__libc_free(ptr));
     return LOGGED_CALL(noob_free, ptr);
 }
 
@@ -124,7 +121,7 @@ void* realloc(void* oldptr, size_t newsize) {
     //  and then shrink it back, and now it's unprotected
     if (oldptr && noob_is_nonnoob((uintptr_t) oldptr))
         return __libc_realloc(oldptr, newsize);
-    IF_NOT_HOOKED(__libc_realloc(oldptr, newsize));
+    IF_NOT_N00BALLOC(__libc_realloc(oldptr, newsize));
     // (realloc to 0 bytes frees)
     if (newsize && !pad_size(newsize, &newsize))
         return fail_with(ENOMEM);
@@ -150,7 +147,7 @@ void* reallocarray (void *ptr, size_t nmemb, size_t size) {
 // the other aligned allocation functions all end up here
 decltype(memalign) __libc_memalign;
 void* memalign(size_t alignment, size_t size) {
-    IF_NOT_HOOKED(__libc_memalign(alignment, size));
+    IF_NOT_N00BALLOC(__libc_memalign(alignment, size));
     if (std::popcount(alignment) != 1)
         return fail_with(EINVAL);
     if (!pad_size(size, &size))
@@ -187,7 +184,7 @@ int posix_memalign (void **memptr, size_t alignment, size_t size) {
 
 decltype(calloc) __libc_calloc;
 void* calloc(size_t nmemb, size_t size) {
-    IF_NOT_HOOKED(__libc_calloc(nmemb, size));
+    IF_NOT_N00BALLOC(__libc_calloc(nmemb, size));
     size_t nbytes;
     if (__builtin_mul_overflow(nmemb, size, &nbytes) || !pad_size(nbytes, &nbytes))
         return fail_with(ENOMEM);
@@ -199,7 +196,7 @@ void* calloc(size_t nmemb, size_t size) {
 size_t malloc_usable_size(void* ptr) {
     if (!ptr || noob_is_nonnoob((uintptr_t) ptr))
         return malloc_usable_size_fn()(ptr);
-    IF_NOT_HOOKED(malloc_usable_size_fn()(ptr));
+    IF_NOT_N00BALLOC(malloc_usable_size_fn()(ptr));
     return LOGGED_CALL(noob_usable_size, ptr);
 }
 
