@@ -18,6 +18,8 @@
 #endif
 #include <sys/syscall.h>
 
+#include <array>
+#include <atomic>
 #include <new>
 #include <vector>
 #include <bit>
@@ -114,6 +116,37 @@ static uintptr_t noob_heap_base(uint8_t power) {
 struct NOOBBlock {
     void* ptr;
     bool is_definitely_zero;
+};
+
+// hands out the memory of the N00B region
+//  shared by all threads
+class NOOBRegionManager {
+    constexpr static size_t num_size_classes = NOOB_MAX_HEAP_POWER - NOOB_MIN_POWER + 1;
+    // map size class to next free region
+    //  each region starts mapping arenas at noob_heap_base
+    std::array<std::atomic<uintptr_t>, num_size_classes> next_arena_base;
+    static_assert(std::atomic<uintptr_t>::is_always_lock_free);
+
+public:
+    NOOBRegionManager() {
+        for (uint8_t power = NOOB_MIN_POWER; power <= NOOB_MAX_HEAP_POWER; power++)
+            next_arena_base.at(power - NOOB_MIN_POWER) = noob_heap_base(power);
+    }
+
+    // makes the next `size` bytes of this size region accessible
+    uint8_t* new_arena_for(uint8_t power, size_t size) {
+        // relaxed is fine here, nobody waits for this value to change. Just need the RMW to be atomic
+        auto base = next_arena_base.at(power - NOOB_MIN_POWER).fetch_add(size, std::memory_order_relaxed);
+        assert(base + size <= size_region_base(power) + size_region_size() && "No more VM space available");
+        ASSERT_ELSE_PERROR(mprotect((void*) base, size, PROT_READ|PROT_WRITE) == 0);
+        return (uint8_t*) base;
+    }
+
+    // is `addr` in the arenas we handed out so far?
+    bool contains(uint8_t power, uintptr_t addr) const {
+        // relaxed is also fine here
+        return addr >= noob_heap_base(power) && addr < next_arena_base.at(power - NOOB_MIN_POWER).load(std::memory_order_relaxed);
+    }
 };
 
 // The NOOBArena metadata lives at the start of the arena area, in the first (reserved) block(s)
@@ -225,13 +258,12 @@ struct NOOBSizeAllocator {
     // if there are any free arenas, they will be in the back here
     std::vector<NOOBArena*> arenas_with_free_entries;
     const uint8_t power;
-    // new arenas are carved out of the size region, one after the other, starting here
-    //  so all arenas lie in [noob_heap_base(power), next_arena_base)
-    uintptr_t next_arena_base;
+    // shared among all size allocators in all threads
+    NOOBRegionManager& region_man;
 
-    NOOBSizeAllocator(uint8_t power) : 
+    NOOBSizeAllocator(uint8_t power, NOOBRegionManager& region_man) : 
         power{power},
-        next_arena_base{noob_heap_base(power)}
+        region_man{region_man}
     {}
 
     NOOBArena* get_or_create_arena() {
@@ -249,10 +281,7 @@ struct NOOBSizeAllocator {
             new_arenas_to_create = 0x1000/single_arena_size(power);
             multiarena_size = 0x1000;
         }
-        auto multiarena_base = (uint8_t*) next_arena_base;
-        next_arena_base += multiarena_size;
-        assert(next_arena_base <= size_region_base(power) + size_region_size() && "No more VM space available");
-        ASSERT_ELSE_PERROR(mprotect(multiarena_base, multiarena_size, PROT_READ|PROT_WRITE) == 0);
+        auto multiarena_base = region_man.new_arena_for(power, multiarena_size);
 
         // iterate through the arena space. for non-multiarenas, this loop executes just once
         do {
@@ -280,7 +309,7 @@ struct NOOBSizeAllocator {
 
     NOOBArena* find_arena(void* ptr) {
         auto base = arena_base((uintptr_t) ptr);
-        assert(base >= noob_heap_base(power) && base < next_arena_base && "Cannot find block to free in any arena??");
+        assert(region_man.contains(power, base) && "Cannot find block to free in any arena??");
         return (NOOBArena*) base;
     }
 
@@ -350,6 +379,7 @@ static void verify_noob_memlayout() {
 extern "C" void noob_initialize_noobstacks() __attribute__((weak));
 
 struct NOOBAllocator {
+    NOOBRegionManager regions;
     std::vector<NOOBSizeAllocator> per_size_allocators;
     // determines maximum allocation size
     const uint8_t max_power;
@@ -420,7 +450,7 @@ struct NOOBAllocator {
 
         assert(max_power > min_power && max_power < NON_NOOB_MIN_POWER && max_power <= (42 - TAG_WIDTH));
         for (uint8_t power = min_power; power <= max_power; power++) {
-            per_size_allocators.push_back(NOOBSizeAllocator{power});
+            per_size_allocators.push_back(NOOBSizeAllocator{power, regions});
         }
 
         hooked = true;
