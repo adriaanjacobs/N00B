@@ -378,12 +378,82 @@ static void verify_noob_memlayout() {
 // if we are linking into a hardened program, this function will be defined by the NOOB compiler
 extern "C" void noob_initialize_noobstacks() __attribute__((weak));
 
-struct NOOBAllocator {
-    NOOBRegionManager regions;
+// one allocator per thread
+struct NOOBThreadAllocator {
     std::vector<NOOBSizeAllocator> per_size_allocators;
     // determines maximum allocation size
     const uint8_t max_power;
     const uint8_t min_power = std::max(4, NOOB_MIN_POWER);
+
+    NOOBThreadAllocator(uint8_t max_power, NOOBRegionManager& region_man) :
+        max_power{max_power}
+    {
+        assert(max_power > min_power && max_power < NON_NOOB_MIN_POWER && max_power <= (42 - TAG_WIDTH));
+        for (uint8_t power = min_power; power <= max_power; power++) {
+            per_size_allocators.push_back(NOOBSizeAllocator{power, region_man});
+        }
+    }
+
+    NOOBSizeAllocator& getSizeAllocatorForPower(uint8_t power) {
+        size_t index = power - min_power;
+        return per_size_allocators.at(index);
+    }
+
+    NOOBSizeAllocator& getSizeAllocatorFor(size_t allocation_size) {
+        if (allocation_size < 16)
+            allocation_size = 16;
+        return getSizeAllocatorForPower(std::countr_zero(std::bit_ceil(allocation_size)));
+    }
+
+    void* allocate(size_t nbytes) {
+        return getSizeAllocatorFor(nbytes).allocate().ptr;
+    }
+
+    // aborts unless `ptr` points to the start of a block with a valid toptag
+    void assert_ptr_valid(void* ptr) {
+#if NOOB_TAG_POINTERS
+        // now for a quick security check
+        // check that it is still pointing to the original alloc
+        bool freed_pointer_in_bounds = extract_inpointertag((uintptr_t) ptr) == extract_toptag((uintptr_t) ptr);
+#if COUNT_NOOB_FAILURES
+        noob_total_dereferences++;
+        noob_failed_checks += !freed_pointer_in_bounds;
+#else
+        assert(freed_pointer_in_bounds);
+#endif
+#endif
+        // check that it is pointing to the base of the alloc
+        assert(extract_offset((uintptr_t) ptr) == 0);
+    }
+
+    void free(void* ptr) {
+        assert_ptr_valid(ptr);
+        // now delegate to the relevant size allocator to mark as free
+        getSizeAllocatorForPower(extract_power((uintptr_t) ptr)).free(ptr);
+    }
+
+    void* realloc(void* oldptr, size_t newsize) {
+        assert_ptr_valid(oldptr);
+        auto power = extract_power((uintptr_t) oldptr);
+        getSizeAllocatorForPower(power).assert_is_allocated(oldptr);
+        auto oldsize = 1ULL << power;
+        if (oldsize >= newsize)
+            return oldptr;
+        auto newptr = allocate(newsize);
+        memcpy(noob_striptop(newptr), noob_striptop(oldptr), oldsize);
+        free(oldptr);
+        return newptr;
+    }
+
+    void* zalloc(size_t nbytes) {
+        return getSizeAllocatorFor(nbytes).zalloc();
+    }
+};
+
+// process-level N00B allocator: manages per-thread allocators
+struct NOOBAllocator {
+    const uint8_t max_power; // max alloc size
+    NOOBRegionManager regions;
 
     __attribute__((optnone))
     NOOBAllocator(uint8_t max_power) :
@@ -448,67 +518,14 @@ struct NOOBAllocator {
                 ASSERT_ELSE_PERROR(errno == EEXIST);
         }
 
-        assert(max_power > min_power && max_power < NON_NOOB_MIN_POWER && max_power <= (42 - TAG_WIDTH));
-        for (uint8_t power = min_power; power <= max_power; power++) {
-            per_size_allocators.push_back(NOOBSizeAllocator{power, regions});
-        }
-
         hooked = true;
     }
 
-    NOOBSizeAllocator& getSizeAllocatorForPower(uint8_t power) {
-        size_t index = power - min_power;
-        return per_size_allocators.at(index);
-    }
-
-    NOOBSizeAllocator& getSizeAllocatorFor(size_t allocation_size) {
-        if (allocation_size < 16)
-            allocation_size = 16;
-        return getSizeAllocatorForPower(std::countr_zero(std::bit_ceil(allocation_size)));
-    }
-
-    void* allocate(size_t nbytes) {
-        return getSizeAllocatorFor(nbytes).allocate().ptr;
-    }
-
-    // aborts unless `ptr` points to the start of a block with a valid toptag
-    void assert_ptr_valid(void* ptr) {
-#if NOOB_TAG_POINTERS
-        // now for a quick security check
-        // check that it is still pointing to the original alloc
-        bool freed_pointer_in_bounds = extract_inpointertag((uintptr_t) ptr) == extract_toptag((uintptr_t) ptr);
-#if COUNT_NOOB_FAILURES
-        noob_total_dereferences++;
-        noob_failed_checks += !freed_pointer_in_bounds;
-#else
-        assert(freed_pointer_in_bounds);
-#endif
-#endif
-        // check that it is pointing to the base of the alloc
-        assert(extract_offset((uintptr_t) ptr) == 0);
-    }
-
-    void free(void* ptr) {
-        assert_ptr_valid(ptr);
-        // now delegate to the relevant size allocator to mark as free
-        getSizeAllocatorForPower(extract_power((uintptr_t) ptr)).free(ptr);
-    }
-
-    void* realloc(void* oldptr, size_t newsize) {
-        assert_ptr_valid(oldptr);
-        auto power = extract_power((uintptr_t) oldptr);
-        getSizeAllocatorForPower(power).assert_is_allocated(oldptr);
-        auto oldsize = 1ULL << power;
-        if (oldsize >= newsize)
-            return oldptr;
-        auto newptr = allocate(newsize);
-        memcpy(noob_striptop(newptr), noob_striptop(oldptr), oldsize);
-        free(oldptr);
-        return newptr;
-    }
-
-    void* zalloc(size_t nbytes) {
-        return getSizeAllocatorFor(nbytes).zalloc();
+    // this thread's NOOBThreadAllocator
+    NOOBThreadAllocator& curthread() {
+        // FIXME: leaks (along with its addrspace usage) when thread exits
+        static thread_local NOOBThreadAllocator* curthread_allocator = new NOOBThreadAllocator{max_power, regions};
+        return *curthread_allocator;
     }
 };
 
@@ -517,37 +534,37 @@ NOOBAllocator& noob_allocator = *new NOOBAllocator{NOOB_MAX_HEAP_POWER};
 
 void* noob_malloc(size_t nbytes) {
     assert(!hooked);
-    return noob_allocator.allocate(nbytes);
+    return noob_allocator.curthread().allocate(nbytes);
 }
 
 void noob_free(void* ptr) {
     assert(!hooked);
     if (!ptr)
         return;
-    noob_allocator.free(ptr);
+    noob_allocator.curthread().free(ptr);
 }
 
 void* noob_realloc(void* oldptr, size_t newsize) {
     assert(!hooked);
     if (!oldptr)
-        return noob_allocator.allocate(newsize);
+        return noob_allocator.curthread().allocate(newsize);
     if (!newsize) {
-        noob_allocator.free(oldptr);
+        noob_allocator.curthread().free(oldptr);
         return NULL;
     }
-    return noob_allocator.realloc(oldptr, newsize);
+    return noob_allocator.curthread().realloc(oldptr, newsize);
 }
 
 void* noob_memalign(size_t alignment, size_t size) {
     assert(!hooked);
     assert(std::popcount(alignment) == 1); // pow2. might fail if 0
     size = std::max(alignment, std::bit_ceil(size));
-    return noob_allocator.allocate(size);
+    return noob_allocator.curthread().allocate(size);
 }
 
 void* noob_calloc(size_t nbytes) {
     assert(!hooked);
-    return noob_allocator.zalloc(nbytes);
+    return noob_allocator.curthread().zalloc(nbytes);
 }
 
 size_t noob_usable_size(void* ptr) {
