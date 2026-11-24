@@ -26,7 +26,6 @@
 #include <array>
 #include <atomic>
 #include <new>
-#include <deque>
 #include <vector>
 #include <bit>
 #include <bitset>
@@ -567,22 +566,27 @@ extern "C" void noob_initialize_noobstacks() __attribute__((weak));
 
 // one allocator per thread
 struct NOOBThreadAllocator {
-    // "deque" so that size allocators never move in memory 
-    //  to avoid invalidating `owner` pointers 
-    std::deque<NOOBSizeAllocator> per_size_allocators;
+    static constexpr uint8_t min_power = std::max(4, NOOB_MIN_POWER);
+    static constexpr uint8_t max_power = NOOB_MAX_HEAP_POWER;
+    static_assert(max_power > min_power && max_power < NON_NOOB_MIN_POWER && max_power <= (42 - TAG_WIDTH));
+    static constexpr size_t num_powers = max_power - min_power + 1;
+
+    // allocator per size class, at index `power - min_power`
+    //  sizeallocators should never move in memory, since arenas refer back to them
+    std::array<NOOBSizeAllocator, num_powers> per_size_allocators;
     // intrusive linked list member for exited_allocators
     NOOBThreadAllocator* next_exited = nullptr;
-    // determines maximum allocation size
-    const uint8_t max_power;
-    const uint8_t min_power = std::max(4, NOOB_MIN_POWER);
 
-    NOOBThreadAllocator(uint8_t max_power, NOOBRegionManager& region_man) :
-        max_power{max_power}
-    {
-        assert(max_power > min_power && max_power < NON_NOOB_MIN_POWER && max_power <= (42 - TAG_WIDTH));
-        for (uint8_t power = min_power; power <= max_power; power++) {
-            per_size_allocators.emplace_back(power, region_man);
-        }
+    NOOBThreadAllocator(NOOBRegionManager& region_man) :
+        // use a helper here to construct size allocators for each valid power
+        per_size_allocators{make_size_allocators(region_man, std::make_index_sequence<num_powers>{})}
+    {}
+
+    // builds the array in place: {NOOBSizeAllocator{min_power + 0, ...}, NOOBSizeAllocator{min_power + 1, ...}, ...}
+    //  as size allocators cannot be copied or moved
+    template<size_t... index>
+    static std::array<NOOBSizeAllocator, num_powers> make_size_allocators(NOOBRegionManager& region_man, std::index_sequence<index...>) {
+        return {NOOBSizeAllocator{min_power + index, region_man}...};
     }
 
     NOOBSizeAllocator& getSizeAllocatorForPower(uint8_t power) {
@@ -643,7 +647,6 @@ struct NOOBThreadAllocator {
 
 // process-level N00B allocator: manages per-thread allocators
 struct NOOBAllocator {
-    const uint8_t max_power; // max alloc size
     NOOBRegionManager regions;
 
     // allocators whose thread has exited
@@ -655,9 +658,7 @@ struct NOOBAllocator {
     // this thread's allocator
     static inline thread_local NOOBThreadAllocator* curthread_allocator NOOB_FAST_TLS = nullptr;
 
-    NOOBAllocator(uint8_t max_power) :
-        max_power{max_power}
-    {
+    NOOBAllocator() {
         fprintf(stderr, "Initializing NOOB...\n");
         
         verify_noob_memlayout();
@@ -735,7 +736,7 @@ private:
     NOOBThreadAllocator* adopt_or_create() {
         NOOBThreadAllocator* allocator = exited_allocators.pop();
         if (!allocator)
-            allocator = new NOOBThreadAllocator{max_power, regions}; // (we're inside N00Balloc: this comes from glibc)
+            allocator = new NOOBThreadAllocator{regions}; // (we're inside N00Balloc: this comes from glibc)
         // make sure this allocator gets passed to the on_thread_exit function
         int err = pthread_setspecific(thread_exit_key, allocator);
         assert(err == 0);
@@ -748,7 +749,7 @@ private:
 };
 
 // never destroyed
-NOOBAllocator& noob_allocator = *new NOOBAllocator{NOOB_MAX_HEAP_POWER};
+NOOBAllocator& noob_allocator = *new NOOBAllocator{};
 
 // thread exit callback
 //  record its allocator in the list
