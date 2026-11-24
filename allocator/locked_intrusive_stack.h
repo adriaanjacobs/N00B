@@ -8,22 +8,27 @@
 //  exclusive membership: an object must not exist more than once on the stack (to avoid cycles)
 template<typename T, T* T::*next>
 class LockedIntrusiveStack {
-    std::mutex lock;
+    std::mutex mutex;
     T* top = nullptr;
 
 public:
     void push(T* obj) {
-        std::lock_guard guard{lock};
+        std::lock_guard guard{mutex};
         obj->*next = top;
         top = obj;
     }
 
     // returns nullptr if the stack is empty
     T* pop() {
-        std::lock_guard guard{lock};
+        std::lock_guard guard{mutex};
         T* obj = top;
         if (obj)
             top = obj->*next;
         return obj;
     }
+
+    // explicit lock/unlock operations 
+    //  that we use for fork handling
+    void lock() { mutex.lock(); }
+    void unlock() { mutex.unlock(); }
 };

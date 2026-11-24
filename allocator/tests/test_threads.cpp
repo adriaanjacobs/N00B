@@ -7,6 +7,8 @@
 
 #include <malloc.h>
 #include <pthread.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -440,6 +442,35 @@ TEST(double_free_across_threads) {
         run_threads(1, [&](int) { free(ptr); });
         free(ptr);
     }, "Double free");
+}
+
+// forks while other threads start and exit: the child can still start and exit threads, and allocate
+TEST(fork_while_threads_start_and_exit) {
+    std::atomic<bool> stop{false};
+    run_threads(5, [&](int t) {
+        if (t < 4) {
+            while (!stop)
+                run_threads(1, [](int) { free(malloc(64)); });
+            return;
+        }
+        for (int i = 0; i < 5000; i++) {
+            pid_t pid = fork();
+            CHECK(pid >= 0);
+            if (pid == 0) {
+                alarm(10); // (a deadlock fails the test, rather than hang it)
+                run_threads(1, [](int) { free(malloc(64)); });
+                free(malloc(64));
+                _exit(0);
+            }
+            int status;
+            CHECK(waitpid(pid, &status, 0) == pid);
+            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                fprintf(stderr, "child %d: status 0x%x\n", i, status);
+                abort();
+            }
+        }
+        stop = true;
+    });
 }
 
 int main(int argc, char** argv) {

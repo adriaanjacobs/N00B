@@ -718,6 +718,7 @@ struct NOOBAllocator {
         }
 
         ASSERT_ELSE_PERROR(pthread_key_create(&thread_exit_key, on_thread_exit) == 0);
+        ASSERT_ELSE_PERROR(pthread_atfork(before_fork, after_fork, after_fork) == 0);
 
         hooked = true;
     }
@@ -742,6 +743,8 @@ private:
     }
 
     static void on_thread_exit(void* allocator);
+    static void before_fork();
+    static void after_fork();
 };
 
 // never destroyed
@@ -757,6 +760,18 @@ void NOOBAllocator::on_thread_exit(void* allocator) {
     //   a new allocator and register this destructor again
     //  that will happen a few times (4, under glibc it seems) until pthread stops honoring
     //  our registered destructor, at which point the allocator will leak
+}
+
+// make sure we have all the locks before fork here, so
+//  the process doesn't randomly resume/start with a locked mutex somewhere
+//  because we killed a bunch of threads
+void NOOBAllocator::before_fork() {
+    noob_allocator.exited_allocators.lock();
+}
+
+// unlock in both parent and child
+void NOOBAllocator::after_fork() {
+    noob_allocator.exited_allocators.unlock();
 }
 
 void* noob_malloc(size_t nbytes) {
