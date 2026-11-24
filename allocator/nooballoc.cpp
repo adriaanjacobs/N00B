@@ -653,7 +653,7 @@ struct NOOBAllocator {
     pthread_key_t thread_exit_key;
 
     // this thread's allocator
-    static inline thread_local NOOBThreadAllocator* curthread_allocator = nullptr;
+    static inline thread_local NOOBThreadAllocator* curthread_allocator NOOB_FAST_TLS = nullptr;
 
     NOOBAllocator(uint8_t max_power) :
         max_power{max_power}
