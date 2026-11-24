@@ -35,10 +35,17 @@ public:
     }
 
     // resets all bits, calling `fn(idx)` for each bit that was set
+    //  best effort w.r.t. concurrent test_and_sets()s (may or may be reset here)
+    //  but consistent: if we reset them (i.e., we observed them as set), we call fn()
     template<typename Fn>
     void reset_all(Fn&& fn) {
-        for (size_t word = 0; word < N / 64; word++)
+        for (size_t word = 0; word < N / 64; word++) {
+            // optimistically skip zero words to avoid an xchg
+            //  this is common because we sometimes call `reset_all` in quite quick succession
+            if (!words[word].load())
+                continue;
             for (auto bits = words[word].exchange(0); bits; bits &= bits - 1)
                 fn(word * 64 + std::countr_zero(bits));
+        }
     }
 };
