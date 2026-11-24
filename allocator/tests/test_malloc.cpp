@@ -142,6 +142,25 @@ TEST(freed_blocks_are_reused) {
     free(keep_arena);
 }
 
+// also when they are in an arena that was full
+TEST(blocks_of_full_arenas_are_reused) {
+    // fill a few arenas: all but the last are full
+    std::vector<void*> ptrs;
+    for (int i = 0; i < 3 * (1 << TAG_WIDTH); i++)
+        ptrs.push_back(malloc(64));
+    void* ptr = ptrs[0];
+    free(ptr);
+    // reused before any new arena is needed
+    std::vector<void*> again;
+    again.reserve(3 * (1 << TAG_WIDTH)); // (allocated up front: it must not take that block itself)
+    bool reused = false;
+    for (int i = 0; i < 3 * (1 << TAG_WIDTH) && !reused; i++) {
+        again.push_back(malloc(64));
+        reused = again.back() == ptr;
+    }
+    CHECK(reused);
+}
+
 static unsigned char pattern(uintptr_t addr, size_t i) {
     return (addr >> 4) * 31 + i * 7 + 1;
 }

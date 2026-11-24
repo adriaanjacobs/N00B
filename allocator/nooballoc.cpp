@@ -1,5 +1,6 @@
 #include "nooballoc.h"
 #include "atomic_bitset.h"
+#include "atomic_intrusive_stack.h"
 
 #include <NOOB/config.h>
 #include <NOOB/memlayout.h>
@@ -22,6 +23,7 @@
 #include <array>
 #include <atomic>
 #include <new>
+#include <deque>
 #include <vector>
 #include <bit>
 #include <bitset>
@@ -154,13 +156,27 @@ struct NOOBSizeAllocator;
 
 // The NOOBArena metadata lives at the start of the arena area, in the first (reserved) block(s)
 //  This "remote" part of it may be used by any thread (e.g. to free a block in another thread's arena)
-struct alignas(64) 
+class alignas(64) 
 NOOBRemoteArena {
     // collects blocks freed by non-owning threads, mimalloc-style
     AtomicBitset<NOOB_OBJS_PER_ARENA> remotely_freed;
     // the size allocator that created this arena
     NOOBSizeAllocator* const owner;
+    // intrusive linked list `next` field for returned_arenas
+    NOOBRemoteArena* next_returned = nullptr;
 
+protected:
+    // is this arena on track to be used by the owner, or not?
+    // arenas move through a cycle: 
+    // 1) FALSE: arenas_with_free_entries (local owner list)
+    // 2) TRUE: full -> forgotten
+    // 3) FALSE: returned_arenas (or immediately back to local list)
+    // 4) FALSE: get_or_create_arena -> back to (1)
+    std::atomic<bool> forgotten = false;
+
+public:
+    // build type here to use private member
+    using ReturnedArenas = AtomicIntrusiveStack<NOOBRemoteArena, &NOOBRemoteArena::next_returned>;
 
     NOOBRemoteArena(NOOBSizeAllocator* owner) :
         owner{owner}
@@ -204,18 +220,53 @@ NOOBRemoteArena {
         return idx;
     }
 
+    bool is_owned_by(const NOOBSizeAllocator* size_allocator) const {
+        return owner == size_allocator;
+    }
+
+    bool is_remotely_freed(uint idx) const {
+        return remotely_freed.test(idx);
+    }
+
     // for threads other than the owner
-    //  mark as free in the `remotely_freed` bits
+    //  mark as free in the `remotely_freed` bits, 
+    //  and return the arena to its owner if it had forgotten about it
     void free_remotely(void* ptr) {
         bool was_freed = remotely_freed.test_and_set(idx_of_block(ptr));
         assert(!was_freed && "Double free! This block is already free.");
-        // final double free check happens later, once we merge into the local free bits
+        // final double free check happens later, once the owner reads the remote free bits
+        return_to_owner();
     }
+
+protected:
+    bool has_remote_frees() const {
+        return remotely_freed.any();
+    }
+
+    // reset the remotely_freed bits 
+    //  and calls `fn(idx)` for each freed object
+    template<typename Fn>
+    void take_remote_frees(Fn&& fn) {
+        remotely_freed.reset_all(fn);
+    }
+
+    // mark this arena as unforgotten
+    //  and return whether we were the one to unforget it
+    bool i_unforget_it() {
+        bool was_forgotten = forgotten.exchange(false);
+        return was_forgotten;
+    }
+
+private:
+    // if the owner had forgotten about this arena, push it onto the owner's returned_arenas
+    //  (only for remote frees: the owner takes its forgotten arenas back itself, with i_unforget_it)
+    void return_to_owner();
 };
 
 
 // The complete arena metadata, including the members that only the owning thread may manipulate
-struct NOOBArena : private NOOBRemoteArena {
+//  all functions on this object are _only_ called by owning threads :)
+struct NOOBArena : protected NOOBRemoteArena {
     // on its own cache line: other threads write to the shared part, the owner writes to this part
     alignas(64) 
     std::bitset<NOOB_OBJS_PER_ARENA> free_status;
@@ -256,6 +307,29 @@ struct NOOBArena : private NOOBRemoteArena {
         assert(free_status.any()); // otherwise this arena is so small we just filled it with arithmetic padding
     }
 
+    // mark this full arena as forgotten: it is in none of our lists anymore
+    //  the first free into it (local/remote) will return it to us
+    //  returns whether we forgot it (otherwise, it has free entries again & we keep it)
+    bool forget_if_no_remote_frees() {
+        assert(!forgotten); // no races on this, we are owner
+        forgotten = true;
+
+        // catch a race here where a remote free came in _after_ we decided to forget this arena
+        //  if so, take it back right away (unless a remote free already returned it)
+        //  this is necessary: without it, a remote thread may free _before_ we were marked as forgotten
+        //      and then no one would unforget us
+        if (has_remote_frees())
+            // return_to_owner-style race to see who unforgets it
+            if (i_unforget_it()) {
+                // if it's us, let the caller put it back into arenas_with_free_entries
+                collect_remote_frees();
+                return false;
+            }
+        return true;
+    }
+
+    using NOOBRemoteArena::i_unforget_it;
+
     NOOBBlock allocate_at(uint idx) {
         // use this one
         free_status[idx] = false;
@@ -285,7 +359,7 @@ struct NOOBArena : private NOOBRemoteArena {
     // the index of the allocated block `ptr` points to
     uint idx_of_allocated_block(void* ptr) const {
         auto idx = idx_of_block(ptr);
-        assert(free_status[idx] == false && !remotely_freed.test(idx) && "Double free! This block is already free.");
+        assert(free_status[idx] == false && !is_remotely_freed(idx) && "Double free! This block is already free.");
         return idx;
     }
 
@@ -295,7 +369,7 @@ struct NOOBArena : private NOOBRemoteArena {
 
     // merges remote frees into our local free bits
     void collect_remote_frees() {
-        remotely_freed.reset_all([&](size_t idx) {
+        take_remote_frees([&](size_t idx) {
             assert(free_status[idx] == false && "Double free! This block is already free.");
             free_status[idx] = true;
         });
@@ -310,6 +384,8 @@ inline size_t NOOBRemoteArena::num_reserved_front_blocks() const {
 struct NOOBSizeAllocator {
     // if there are any free arenas, they will be in the back here
     std::vector<NOOBArena*> arenas_with_free_entries;
+    // forgotten (full) arenas that (remote) threads freed objects in
+    NOOBRemoteArena::ReturnedArenas returned_arenas;
     const uint8_t power;
     // shared among all size allocators in all threads
     NOOBRegionManager& region_man;
@@ -321,7 +397,28 @@ struct NOOBSizeAllocator {
 
     NOOBArena* get_or_create_arena() {
         // if there are any free arenas, they'll be in the back of `arenas_with_free_entries`
-        if (!arenas_with_free_entries.empty() && !arenas_with_free_entries.back()->is_full())
+        if (!arenas_with_free_entries.empty()) {
+            assert(!arenas_with_free_entries.back()->is_full() && "arenas_with_free_entries should only hold arenas with free entries");
+            return arenas_with_free_entries.back();
+        }
+
+        // no free arenas in our local list, check the returned arenas
+        returned_arenas.take_all([&](NOOBRemoteArena* remote) {
+            auto arena = one_of_us(remote);
+            assert(arena && "only our own arenas should be returned to us");
+            // in rare cases, a returned arena may still be full:
+            //  if (i) a remote thread stalls after deciding to return the arena, and
+            //      (ii) the owner locally frees a block, unforgets it, fills it up again, and forgets it again
+            //  then the remote thread will observe a forgotten (but non-free) arena, and return it. 
+            //      That's no biggie: we check for it here
+            arena->collect_remote_frees();
+            if (arena->is_full())
+                if(arena->forget_if_no_remote_frees())
+                    return; // we've forgotten it or it's in the returned list
+            // if wasn't full or we haven't forgotten it
+            arenas_with_free_entries.push_back(arena);
+        });
+        if (!arenas_with_free_entries.empty())
             return arenas_with_free_entries.back();
 
         // there are no free entries in any of the arenas, create a new one
@@ -353,24 +450,21 @@ struct NOOBSizeAllocator {
         auto ret = arena->allocate();
         assert(ret.ptr);
 
-        // if the arena appears full now (no free blocks), 
-        //  see if there were remote frees
-        if (arena->is_full()) 
+        // if we just filled this arena (also counting other threads' frees), 
+        //  then forget about it
+        if (arena->is_full())
             arena->collect_remote_frees();
-        // then check again
-        // if we really just filled this arena, 
-        //  remove it from the arenas with free entries
-        if (arena->is_full()) {
-            assert(arena == arenas_with_free_entries.back());
-            arenas_with_free_entries.pop_back();
-            // FIXME: once we give up here, if the arena only sees remote frees, they won't put it back on the list
-            //  and allocate() will request new arenas rather than reuse the current ones. -> infinite arena leakage
-        }
+        if (arena->is_full())
+            if (arena->forget_if_no_remote_frees()) {
+                // we have successfully forgotten it
+                assert(arena == arenas_with_free_entries.back());
+                arenas_with_free_entries.pop_back();
+            } // else we keep it in the local list
         return ret;
     }
 
     // find the arena in which `ptr` points (may be remote)
-    NOOBRemoteArena* find_arena(void* ptr) {
+    NOOBRemoteArena* align_to_arena(void* ptr) {
         uintptr_t base = arena_base((uintptr_t) ptr);
         assert(region_man.contains(power, base) && "Cannot find block to free in any arena??");
         return (NOOBRemoteArena*) base;
@@ -378,23 +472,28 @@ struct NOOBSizeAllocator {
 
     // aborts if `ptr`'s block is not currently allocated
     void assert_is_allocated(void* ptr) {
-        auto remote = find_arena(ptr);
+        auto remote = align_to_arena(ptr);
         if (auto arena = one_of_us(remote))
             arena->idx_of_allocated_block(ptr);
         else // another thread's arena: only check its remote free bits
-            assert(!remote->remotely_freed.test(remote->idx_of_block(ptr)) && "Double free! This block is already free.");
+            assert(!remote->is_remotely_freed(remote->idx_of_block(ptr)) && "Double free! This block is already free.");
     }
 
     void free(void* ptr) {
-        auto remote = find_arena(ptr);
+        auto remote = align_to_arena(ptr);
         auto arena = one_of_us(remote);
         if (!arena)
             return remote->free_remotely(ptr);
         bool was_full = arena->is_full();
         arena->free(ptr);
-        // if the arena was full, reintroduce it to the list of free arenas
-        if (was_full) 
-            arenas_with_free_entries.push_back(arena);
+        // if the arena was full (i.e. forgotten), check if we are the first to observe this
+        //  and if are (we win the race), add it to our local list of free arenas right away
+        if (was_full)
+            // (this is like return_to_owner() 
+            //  but with a fast-path to our local list, 
+            //  since we are owner)
+            if (arena->i_unforget_it())
+                arenas_with_free_entries.push_back(arena);
     }
 
     // zalloc and malloc take the same block now
@@ -411,11 +510,18 @@ struct NOOBSizeAllocator {
 private:
     // the only safe conversion from a remote arena to a local one
     NOOBArena* one_of_us(NOOBRemoteArena* arena) {
-        if (arena->owner == this)
-            return (NOOBArena*) arena;
+        if (arena->is_owned_by(this))
+            return (NOOBArena*) arena; // we are the owner
         return nullptr;
     }
 };
+
+// mark the arena as not forgotten, 
+//  and if we are the first to do so, place it into the returned_arenas
+inline void NOOBRemoteArena::return_to_owner() {
+    if (i_unforget_it())
+        owner->returned_arenas.push(this);
+}
 
 static void verify_noob_memlayout() {
     // Verify memory layout:
@@ -458,7 +564,9 @@ extern "C" void noob_initialize_noobstacks() __attribute__((weak));
 
 // one allocator per thread
 struct NOOBThreadAllocator {
-    std::vector<NOOBSizeAllocator> per_size_allocators;
+    // "deque" so that size allocators never move in memory 
+    //  to avoid invalidating `owner` pointers 
+    std::deque<NOOBSizeAllocator> per_size_allocators;
     // determines maximum allocation size
     const uint8_t max_power;
     const uint8_t min_power = std::max(4, NOOB_MIN_POWER);
@@ -468,7 +576,7 @@ struct NOOBThreadAllocator {
     {
         assert(max_power > min_power && max_power < NON_NOOB_MIN_POWER && max_power <= (42 - TAG_WIDTH));
         for (uint8_t power = min_power; power <= max_power; power++) {
-            per_size_allocators.push_back(NOOBSizeAllocator{power, region_man});
+            per_size_allocators.emplace_back(power, region_man);
         }
     }
 
@@ -533,7 +641,6 @@ struct NOOBAllocator {
     const uint8_t max_power; // max alloc size
     NOOBRegionManager regions;
 
-    __attribute__((optnone))
     NOOBAllocator(uint8_t max_power) :
         max_power{max_power}
     {

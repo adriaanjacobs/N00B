@@ -22,6 +22,13 @@ public:
         return words[idx / 64] & mask(idx);
     }
 
+    bool any() const {
+        for (auto& word : words)
+            if (word.load())
+                return true;
+        return false;
+    }
+
     // sets bit `idx`, and returns whether it was set already
     bool test_and_set(size_t idx) {
         return words[idx / 64].fetch_or(mask(idx)) & mask(idx);

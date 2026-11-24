@@ -14,6 +14,7 @@
 #include <functional>
 #include <mutex>
 #include <random>
+#include <set>
 #include <vector>
 
 extern "C" const void* noob_striptop(const void* ptr);
@@ -82,6 +83,11 @@ struct Queue {
     void push(const Obj& o) {
         std::lock_guard guard{lock};
         objs.push_back(o);
+    }
+
+    size_t size() {
+        std::lock_guard guard{lock};
+        return objs.size();
     }
 
     bool pop(Obj& o) {
@@ -250,6 +256,101 @@ TEST(realloc_across_threads) {
             }
         }
     });
+}
+
+// the arena of block `ptr`
+static uintptr_t arena_of(void* ptr) {
+    uintptr_t addr = (uintptr_t) mem(ptr);
+    return addr & ~(single_arena_size(extract_power(addr)) - 1);
+}
+
+// a thread that keeps allocating while others free its objects must reuse that memory
+TEST(long_lived_producer_reuses_memory) {
+    Queue queue;
+    std::atomic<bool> done{false};
+    std::set<uintptr_t> arenas;
+    run_threads(3, [&](int t) {
+        std::mt19937_64 rng(t);
+        if (t == 0) {
+            for (int i = 0; i < 300000; i++) {
+                Obj o = make(rng, 8);
+                arenas.insert(arena_of(o.ptr));
+                queue.push(o);
+                // keep at most a few thousand objects alive
+                while (queue.size() > 4000)
+                    ;
+            }
+            done = true;
+        } else {
+            Obj o;
+            while (!done || queue.size()) {
+                if (queue.pop(o))
+                    release(o);
+            }
+        }
+    });
+    // ~4000 live objects of at most 256 bytes fit in a few dozen arenas, if freed blocks are reused
+    CHECK(arenas.size() < 200);
+}
+
+// arenas that fill up, and are then freed by another thread, must be reused
+TEST(full_arenas_are_reused) {
+    std::atomic<int> filled{0}, freed{0};
+    std::vector<Obj> batch;
+    std::set<uintptr_t> arenas;
+    run_threads(2, [&](int t) {
+        std::mt19937_64 rng(t);
+        for (int round = 0; round < 100; round++) {
+            if (t == 0) {
+                // fill a few dozen arenas...
+                while (freed < round)
+                    ;
+                for (int i = 0; i < 3000; i++) {
+                    Obj o = make(rng, 6);
+                    arenas.insert(arena_of(o.ptr));
+                    batch.push_back(o);
+                }
+                filled = round + 1;
+            } else {
+                // ...and free all of them
+                while (filled <= round)
+                    ;
+                for (auto& o : batch)
+                    release(o);
+                batch.clear();
+                freed = round + 1;
+            }
+        }
+    });
+    // one round needs a few dozen arenas of 16..64 byte blocks: they must be reused in later rounds
+    CHECK(arenas.size() < 100);
+}
+
+// a full arena that another thread returned (by freeing a block in it), in which its owner then frees a block too
+TEST(returned_arena_freed_by_owner) {
+    // fill a few arenas: all but the last are full
+    std::vector<void*> ptrs;
+    for (int i = 0; i < 3 * (1 << TAG_WIDTH); i++)
+        ptrs.push_back(malloc(64));
+    uintptr_t full = arena_of(ptrs[0]);
+    std::vector<void*> in_full;
+    for (auto p : ptrs)
+        if (arena_of(p) == full)
+            in_full.push_back(p);
+    // another thread frees one of its blocks (returning it to us), then we free another one
+    run_threads(1, [&](int) { free(in_full[0]); });
+    free(in_full[1]);
+    // both blocks are reused (exactly once), and then new arenas follow
+    std::vector<uintptr_t> reused;
+    reused.reserve(16); // (allocated up front: it must not take one of those blocks itself)
+    for (int i = 0; i < 3 * (1 << TAG_WIDTH); i++) {
+        void* p = malloc(64);
+        if (arena_of(p) == full)
+            reused.push_back((uintptr_t) mem(p));
+    }
+    std::sort(reused.begin(), reused.end());
+    CHECK_EQ(reused.size(), 2u);
+    CHECK(reused[0] != reused[1]);
 }
 
 // a double free is still detected when the frees happen on different threads
