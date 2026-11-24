@@ -26,7 +26,7 @@
 #include <array>
 #include <atomic>
 #include <new>
-#include <vector>
+#include <queue>
 #include <bit>
 #include <bitset>
 #include <functional>
@@ -384,8 +384,11 @@ inline size_t NOOBRemoteArena::num_reserved_front_blocks() const {
 }
 
 struct NOOBSizeAllocator {
-    // if there are any free arenas, they will be in the back here
-    std::vector<NOOBArena*> arenas_with_free_entries;
+    // if there are any free arenas, they will be in the front here
+    //  FIFO arena reuse (instead of stack/LIFO like before) because otherwise we can hit 
+    //  an adverse case on alternating malloc/free where an arena is constantly getting put into the list/taken out of the list
+    //      there might be a "recency" downside to this implementation, but it's hard to predict/optimize for
+    std::queue<NOOBArena*> arenas_with_free_entries;
     // forgotten (full) arenas that (remote) threads freed objects in
     NOOBRemoteArena::ReturnedArenas returned_arenas;
     const uint8_t power;
@@ -398,10 +401,9 @@ struct NOOBSizeAllocator {
     {}
 
     NOOBArena* get_or_create_arena() {
-        // if there are any free arenas, they'll be in the back of `arenas_with_free_entries`
         if (!arenas_with_free_entries.empty()) {
-            assert(!arenas_with_free_entries.back()->is_full() && "arenas_with_free_entries should only hold arenas with free entries");
-            return arenas_with_free_entries.back();
+            assert(!arenas_with_free_entries.front()->is_full() && "arenas_with_free_entries should only hold arenas with free entries");
+            return arenas_with_free_entries.front();
         }
 
         // no free arenas in our local list, check the returned arenas
@@ -418,10 +420,10 @@ struct NOOBSizeAllocator {
                 if(arena->forget_if_no_remote_frees())
                     return; // we've forgotten it or it's in the returned list
             // if wasn't full or we haven't forgotten it
-            arenas_with_free_entries.push_back(arena);
+            arenas_with_free_entries.push(arena);
         });
         if (!arenas_with_free_entries.empty())
-            return arenas_with_free_entries.back();
+            return arenas_with_free_entries.front();
 
         // there are no free entries in any of the arenas, create a new one
         //  sometimes, we have to create more than one arena here to fill the minimum amount of memory we get from the OS
@@ -440,11 +442,11 @@ struct NOOBSizeAllocator {
             new_arenas_to_create--;
             void* base = multiarena_base + new_arenas_to_create * single_arena_size(power);
             // in-place construct the arena!
-            arenas_with_free_entries.push_back(new (base) NOOBArena{base, power, this});
+            arenas_with_free_entries.push(new (base) NOOBArena{base, power, this});
 
         } while (new_arenas_to_create);
         
-        return arenas_with_free_entries.back();
+        return arenas_with_free_entries.front();
     }
 
     NOOBBlock allocate() {
@@ -459,8 +461,8 @@ struct NOOBSizeAllocator {
         if (arena->is_full())
             if (arena->forget_if_no_remote_frees()) {
                 // we have successfully forgotten it
-                assert(arena == arenas_with_free_entries.back());
-                arenas_with_free_entries.pop_back();
+                assert(arena == arenas_with_free_entries.front());
+                arenas_with_free_entries.pop();
             } // else we keep it in the local list
         return ret;
     }
@@ -495,7 +497,7 @@ struct NOOBSizeAllocator {
             //  but with a fast-path to our local list, 
             //  since we are owner)
             if (arena->i_unforget_it())
-                arenas_with_free_entries.push_back(arena);
+                arenas_with_free_entries.push(arena);
     }
 
     // zalloc and malloc take the same block now
