@@ -1,6 +1,7 @@
 #include "nooballoc.h"
 #include "atomic_bitset.h"
 #include "atomic_intrusive_stack.h"
+#include "locked_intrusive_stack.h"
 
 #include <NOOB/config.h>
 #include <NOOB/memlayout.h>
@@ -19,6 +20,8 @@
 #include <asm/prctl.h>  // for arch_prctl definitions
 #endif
 #include <sys/syscall.h>
+
+#include <pthread.h>
 
 #include <array>
 #include <atomic>
@@ -567,6 +570,8 @@ struct NOOBThreadAllocator {
     // "deque" so that size allocators never move in memory 
     //  to avoid invalidating `owner` pointers 
     std::deque<NOOBSizeAllocator> per_size_allocators;
+    // intrusive linked list member for exited_allocators
+    NOOBThreadAllocator* next_exited = nullptr;
     // determines maximum allocation size
     const uint8_t max_power;
     const uint8_t min_power = std::max(4, NOOB_MIN_POWER);
@@ -641,6 +646,15 @@ struct NOOBAllocator {
     const uint8_t max_power; // max alloc size
     NOOBRegionManager regions;
 
+    // allocators whose thread has exited
+    LockedIntrusiveStack<NOOBThreadAllocator, &NOOBThreadAllocator::next_exited> exited_allocators;
+    // when a thread exits, pthread passes the value associated with this key to on_thread_exit
+    //  in our case, that will be the threadallocator
+    pthread_key_t thread_exit_key;
+
+    // this thread's allocator
+    static inline thread_local NOOBThreadAllocator* curthread_allocator = nullptr;
+
     NOOBAllocator(uint8_t max_power) :
         max_power{max_power}
     {
@@ -703,19 +717,47 @@ struct NOOBAllocator {
                 ASSERT_ELSE_PERROR(errno == EEXIST);
         }
 
+        ASSERT_ELSE_PERROR(pthread_key_create(&thread_exit_key, on_thread_exit) == 0);
+
         hooked = true;
     }
 
     // this thread's NOOBThreadAllocator
     NOOBThreadAllocator& curthread() {
-        // FIXME: leaks (along with its addrspace usage) when thread exits
-        static thread_local NOOBThreadAllocator* curthread_allocator = new NOOBThreadAllocator{max_power, regions};
+        if (!curthread_allocator)
+            curthread_allocator = adopt_or_create();
         return *curthread_allocator;
     }
+
+private:
+    // an exited thread's allocator, or else a new one
+    NOOBThreadAllocator* adopt_or_create() {
+        NOOBThreadAllocator* allocator = exited_allocators.pop();
+        if (!allocator)
+            allocator = new NOOBThreadAllocator{max_power, regions}; // (we're inside N00Balloc: this comes from glibc)
+        // make sure this allocator gets passed to the on_thread_exit function
+        int err = pthread_setspecific(thread_exit_key, allocator);
+        assert(err == 0);
+        return allocator;
+    }
+
+    static void on_thread_exit(void* allocator);
 };
 
 // never destroyed
 NOOBAllocator& noob_allocator = *new NOOBAllocator{NOOB_MAX_HEAP_POWER};
+
+// thread exit callback
+//  record its allocator in the list
+void NOOBAllocator::on_thread_exit(void* allocator) {
+    assert(curthread_allocator == allocator);
+    curthread_allocator = nullptr;
+    noob_allocator.exited_allocators.push((NOOBThreadAllocator*) allocator);
+    // FIXME: if allocations happen _after_ this point on this thread, we'll recreate
+    //   a new allocator and register this destructor again
+    //  that will happen a few times (4, under glibc it seems) until pthread stops honoring
+    //  our registered destructor, at which point the allocator will leak
+}
 
 void* noob_malloc(size_t nbytes) {
     assert(noob_inside);

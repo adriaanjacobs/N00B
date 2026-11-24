@@ -75,6 +75,12 @@ static void release(const Obj& o) {
     free(o.ptr);
 }
 
+// the arena of block `ptr`
+static uintptr_t arena_of(void* ptr) {
+    uintptr_t addr = (uintptr_t) mem(ptr);
+    return addr & ~(single_arena_size(extract_power(addr)) - 1);
+}
+
 // a mutex-protected queue of objects, to pass them between threads
 struct Queue {
     std::mutex lock;
@@ -113,15 +119,88 @@ TEST(threads_allocate_from_noob) {
 TEST(threads_use_their_own_arenas) {
     std::mutex lock;
     std::vector<uintptr_t> arenas;
+    std::atomic<int> allocated{0};
     run_threads(4, [&](int) {
         void* ptr = malloc(64);
-        std::lock_guard guard{lock};
-        uintptr_t addr = (uintptr_t) mem(ptr);
-        arenas.push_back(addr >> (extract_power(addr) + TAG_WIDTH));
-        // (not freed: a later thread could otherwise reuse this one's allocator... once they are reused)
+        {
+            std::lock_guard guard{lock};
+            uintptr_t addr = (uintptr_t) mem(ptr);
+            arenas.push_back(addr >> (extract_power(addr) + TAG_WIDTH));
+        }
+        // (all threads stay alive until all allocated: an exited thread's allocator, and arenas, go to the next thread)
+        allocated++;
+        while (allocated < 4)
+            ;
+        free(ptr);
     });
     std::sort(arenas.begin(), arenas.end());
     CHECK(std::adjacent_find(arenas.begin(), arenas.end()) == arenas.end());
+}
+
+// a thread that exited hands its allocator, with its arenas, to the next thread
+TEST(exited_threads_arenas_are_reused) {
+    void* first = nullptr;
+    void* second = nullptr;
+    run_threads(1, [&](int) { first = malloc(64); free(first); });
+    run_threads(1, [&](int) { second = malloc(64); free(second); });
+    CHECK(first == second);
+}
+
+// many short-lived threads, leaving objects behind for other threads to free
+TEST(thread_churn) {
+    Queue leftovers;
+    std::set<uintptr_t> arenas;
+    std::mutex lock;
+    for (int round = 0; round < 50; round++) {
+        run_threads(8, [&](int t) {
+            std::mt19937_64 rng(round * 100 + t);
+            Obj o;
+            // free some of what earlier threads left behind
+            for (int i = 0; i < 200 && leftovers.pop(o); i++)
+                release(o);
+            std::vector<Obj> live;
+            for (int i = 0; i < 2000; i++)
+                live.push_back(make(rng, 10));
+            {
+                std::lock_guard guard{lock};
+                for (auto& o : live)
+                    arenas.insert(arena_of(o.ptr));
+            }
+            for (size_t i = 0; i < live.size(); i++) {
+                if (i % 4 == 0)
+                    leftovers.push(live[i]);
+                else
+                    release(live[i]);
+            }
+        });
+    }
+    Obj o;
+    while (leftovers.pop(o))
+        release(o);
+    // 8 threads at a time, each with ~2000 objects (of at most 1 KiB) and some leftovers: if exited threads' arenas
+    //  were not reused, 50 rounds would need ~50x as many arenas
+    CHECK(arenas.size() < 3000);
+}
+
+// a thread that allocates and frees after its allocator was handed on (e.g. in a later thread-specific data destructor)
+TEST(allocates_after_thread_exit) {
+    static pthread_key_t key; // (created after N00Balloc's own: so its destructor runs after N00Balloc's)
+    CHECK(pthread_key_create(&key, [](void*) {
+        std::mt19937_64 rng(1);
+        std::vector<Obj> live;
+        for (int i = 0; i < 200; i++)
+            live.push_back(make(rng, 10));
+        for (auto& o : live)
+            release(o);
+    }) == 0);
+    // (several at a time: while one thread exits, others start, and take over exited threads' allocators)
+    run_threads(4, [&](int) {
+        for (int i = 0; i < 100; i++)
+            run_threads(1, [&](int) {
+                free(malloc(64));
+                CHECK(pthread_setspecific(key, (void*) 1) == 0);
+            });
+    });
 }
 
 // threads that each allocate and free their own objects
@@ -256,12 +335,6 @@ TEST(realloc_across_threads) {
             }
         }
     });
-}
-
-// the arena of block `ptr`
-static uintptr_t arena_of(void* ptr) {
-    uintptr_t addr = (uintptr_t) mem(ptr);
-    return addr & ~(single_arena_size(extract_power(addr)) - 1);
 }
 
 // a thread that keeps allocating while others free its objects must reuse that memory
