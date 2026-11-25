@@ -211,8 +211,7 @@ public:
 
     // the index of `ptr`'s block
     uint idx_of_block(void* ptr) const {
-        auto lowestMSBs = extract_inpointertag((uintptr_t) ptr);
-        uint idx = lowestMSBs - extract_inpointertag(base());
+        uint idx = extract_inpointertag((uintptr_t) ptr);
         
         // sanity checks
         assert(idx < NOOB_OBJS_PER_ARENA);
@@ -234,10 +233,11 @@ public:
     //  mark as free in the `remotely_freed` bits, 
     //  and return the arena to its owner if it had forgotten about it
     void free_remotely(void* ptr) {
-        bool was_freed = remotely_freed.test_and_set(idx_of_block(ptr));
+        uint block_idx = idx_of_block(ptr);
+        bool was_freed = remotely_freed.test_and_set(block_idx);
         assert(!was_freed && "Double free! This block is already free.");
         // final double free check happens later, once the owner reads the remote free bits
-        return_to_owner();
+        return_to_owner_if_forgotten();
     }
 
 protected:
@@ -262,7 +262,7 @@ protected:
 private:
     // if the owner had forgotten about this arena, push it onto the owner's returned_arenas
     //  (only for remote frees: the owner takes its forgotten arenas back itself, with i_unforget_it)
-    void return_to_owner();
+    void return_to_owner_if_forgotten();
 };
 
 
@@ -522,7 +522,7 @@ private:
 
 // mark the arena as not forgotten, 
 //  and if we are the first to do so, place it into the returned_arenas
-inline void NOOBRemoteArena::return_to_owner() {
+inline void NOOBRemoteArena::return_to_owner_if_forgotten() {
     if (i_unforget_it())
         owner->returned_arenas.push(this);
 }

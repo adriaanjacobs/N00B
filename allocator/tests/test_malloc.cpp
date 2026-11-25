@@ -618,6 +618,8 @@ TEST(free_outside_arenas) {
     uintptr_t power = extract_power(addr_of(malloc(16)));
     uintptr_t far = size_region_base(power) + size_region_size() / 2;
     expect_death([&] { free(tagged(far)); }, "Cannot find block");
+    // below the first arena (the region start holds the N00B stack, if any)
+    expect_death([&] { free(tagged(size_region_base(power))); }, "Cannot find block");
 }
 
 // realloc checks its argument like free does, even when the block doesn't need to move
